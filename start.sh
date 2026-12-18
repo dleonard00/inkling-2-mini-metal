@@ -87,7 +87,7 @@ if [[ -n "$PEER_HOST" ]]; then
   case "$CMD" in
     start|stop|restart)
       REMOTE_ARGS=("$CMD" "--host" "$HOST" "--port" "$PORT" "--model-dir" "$MODEL_DIR" "--model-id" "$MODEL_ID" "--draft-k" "$DRAFT_K")
-      if (( ${#EXTRA_ARGS[@]} )); then REMOTE_ARGS+=("${EXTRA_ARGS[@]}"); fi
+      if (( ${#EXTRA_ARGS[@]} )); then REMOTE_ARGS+=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}); fi
       exec ssh -o BatchMode=yes "$PEER_HOST" "'${PEER_DIR}/start.sh' $(printf '%q ' "${REMOTE_ARGS[@]}")"
       ;;
     status)
@@ -130,7 +130,7 @@ cmd_start() {
     --model-dir "$MODEL_DIR" \
     --model-id "$MODEL_ID" \
     --draft-k "$DRAFT_K" \
-    "${EXTRA_ARGS[@]}" \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
@@ -152,7 +152,7 @@ cmd_run() {
     --model-dir "$MODEL_DIR" \
     --model-id "$MODEL_ID" \
     --draft-k "$DRAFT_K" \
-    "${EXTRA_ARGS[@]}"
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 }
 
 cmd_stop() {
