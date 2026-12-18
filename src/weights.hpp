@@ -36,7 +36,7 @@ static constexpr uint32_t HD = 128;
 static constexpr uint32_t D_REL = 16;
 static constexpr uint32_t REL_EXT = 1024;
 static constexpr uint32_t SWA_WIN = 1024;
-static constexpr uint32_t SWA_RING = 5120; // >= MAX_M(4096) + SWA_WIN(1024) -> collision-free 4K prefill!
+static constexpr uint32_t SWA_RING = 9216; // >= MAX_M(4096) + SWA_WIN(1024) -> collision-free 4K prefill!
 static constexpr uint32_t N_EXPERTS = 128;
 static constexpr uint32_t TOP_K = 8;
 static constexpr uint32_t INTER = 1152;
@@ -51,6 +51,20 @@ static constexpr uint32_t DSP_BLOCK = 8;
 static constexpr uint32_t DSP_RANK = 256;
 static constexpr uint32_t DSP_N_TAPS = 4;
 static constexpr uint32_t DSP_TAPS[4] = {5, 23, 41, 48};
+
+// External 5-Layer Block-8 DFlash2 Drafter (incoai / @grantoverton NVFP4)
+static constexpr uint32_t DF2_LAYERS  = 5;
+static constexpr uint32_t DF2_HQ      = 32;
+static constexpr uint32_t DF2_HKV     = 8;
+static constexpr uint32_t DF2_INTER   = 6912;
+static constexpr uint32_t DF2_BLOCK   = 8;
+static constexpr uint32_t DF2_RING    = 2176;
+static constexpr uint32_t DF2_WIN     = 2048;
+static constexpr uint32_t DF2_GROUPS  = 144;
+static constexpr uint32_t DF2_RANK    = 256;
+static constexpr uint32_t DF2_TOPK    = 16;
+static constexpr uint32_t DF2_MASK_ID = 200056;
+static constexpr uint32_t DF2_SHORTLIST_V = 32768;
 
 static constexpr uint32_t VISIT_ORDER[N_VISITS] = {
     0, 1, 2, 3, 4, 5,
@@ -189,11 +203,48 @@ struct DSparkWeights {
     ergo::Slice q4_unembed_b;  // [200058, 36] bf16
 };
 
+struct DFlash2LayerWeights {
+    ergo::Slice input_layernorm;          // [2304] BF16
+    ergo::Slice post_attention_layernorm; // [2304] BF16
+    ergo::Slice q_norm;                   // [128] BF16
+    ergo::Slice k_norm;                   // [128] BF16
+    ergo::Slice attn_conv_base;           // [2, 2, 2304] BF16
+    ergo::Slice attn_conv_proj;           // [576, 2304] BF16
+    ergo::Slice mlp_conv_base;            // [2, 2, 2304] BF16
+    ergo::Slice mlp_conv_proj;            // [576, 2304] BF16
+    Q4Mat qkv_proj;                       // stacked [6144, 2304] (q:4096 | k:1024 | v:1024)
+    Q4Mat o_proj;                         // [2304, 4096]
+    Q4Mat gate_up_proj;                   // stacked [13824, 2304] (gate:6912 | up:6912)
+    Q4Mat down_proj;                      // [2304, 6912]
+};
+
+struct DFlash2Weights {
+    bool loaded = false;
+    bool has_shortlist = false;
+    uint32_t shortlist_v = 0;
+    std::string dir;
+    ergo::Slice hidden_norm;              // [2304] BF16
+    ergo::Slice norm;                     // [2304] BF16
+    Q4Mat fc;                             // [2304, 9216]
+    Q4Mat hidden_proj;                    // [256, 2304]
+    ergo::Slice pred_cb_w;                // [201024, 128] U8 (NVFP4)
+    ergo::Slice pred_cb_s;                // [201024, 16] F8_E4M3
+    float pred_global = 1.0f;
+    ergo::Slice succ_cb_w;                // [201024, 128] U8 (NVFP4)
+    ergo::Slice succ_cb_s;                // [201024, 16] F8_E4M3
+    float succ_global = 1.0f;
+    DFlash2LayerWeights layers[DF2_LAYERS];
+    // Optional 32K shortlist gathered from q4_unembed (42.5 MB -> 100% SLC-resident!)
+    ergo::Slice vocab_map;                // [32768] U32
+    Q4Mat q4_unembed_32k;                 // [32768, 2304]
+};
+
 class ModelWeights {
 public:
     MMContext* ctx = nullptr;
     std::unique_ptr<ergo::MetalArena> shared_arena;
     std::unique_ptr<ergo::MetalArena> weight_arena;
+    std::unique_ptr<ergo::MetalArena> df2_arena;
 
     ergo::Slice embed;              // [201024, 2304] BF16
     ergo::Slice embed_norm;         // [2304] BF16
@@ -204,6 +255,7 @@ public:
 
     LayerWeights layers[N_PHYS_LAYERS];
     DSparkWeights dspark;
+    DFlash2Weights dflash2;
 
     bool load(MMContext* c, const std::string& model_dir, bool load_dspark, MMPipeline* first_touch_pso,
               MMPipeline* q4_quant_pso) {
@@ -698,6 +750,31 @@ public:
             }
         }
 
+
+        // 10. Auto-detect & load optional NVFP4 DFlash2 Drafter (@grantoverton / incoai)
+        if (load_dspark) {
+            bool disable_df2 = false;
+            if (const char* nd = std::getenv("INK_NO_DFLASH2")) disable_df2 = (std::atoi(nd) != 0);
+            if (!disable_df2) {
+                std::vector<std::string> cands;
+                if (const char* ed = std::getenv("INK_DFLASH2_DIR"); ed && ed[0] != '\0') {
+                    cands.push_back(ed);
+                }
+                cands.push_back(model_dir + "/dflash2");
+                cands.push_back(model_dir + "/drafter");
+                cands.push_back(model_dir + "/../Inkling-2-Mini-EXL3-Liberated/dflash2");
+                cands.push_back(model_dir + "/../Inkling-2-Mini-DFlash2");
+                std::string found_dir;
+                for (const auto& cd : cands) {
+                    std::string sf = cd + "/model.safetensors";
+                    if (::access(sf.c_str(), R_OK) == 0) { found_dir = cd; break; }
+                }
+                if (!found_dir.empty()) {
+                    load_dflash2_dir(found_dir);
+                }
+            }
+        }
+
         fprintf(stderr, "[weights] Loaded %.2f GiB weights (shared=%.2f/%.2f GiB, main=%.2f/%.2f GiB, dspark=%s)\n",
                 (double)total_bytes / (1024.0 * 1024.0 * 1024.0),
                 (double)shared_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
@@ -705,6 +782,284 @@ public:
                 (double)weight_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)weight_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
                 dspark.loaded ? "ON" : "OFF");
+        return true;
+    }
+
+    static float fp8_e4m3_to_f32_host(uint8_t bits) {
+        uint32_t s = (bits >> 7) & 1u;
+        uint32_t e = (bits >> 3) & 15u;
+        uint32_t m = bits & 7u;
+        if (e == 15u && m == 7u) return 0.0f; // NaN -> 0
+        float val;
+        if (e == 0u) {
+            val = std::ldexp((float)m, -9); // subnormal: m * 2^-3 * 2^-6
+        } else {
+            val = std::ldexp(1.0f + (float)m / 8.0f, (int)e - 7);
+        }
+        return s ? -val : val;
+    }
+
+    bool load_dflash2_dir(const std::string& df2_dir) {
+        ergo::SafetensorsIndex didx;
+        if (!didx.load_directory(df2_dir)) {
+            fprintf(stderr, "[weights] DFlash2: failed to index %s\n", df2_dir.c_str());
+            return false;
+        }
+        if (didx.tensors.find("fc.weight") == didx.tensors.end() ||
+            didx.tensors.find("layers.4.mlp.down_proj.weight") == didx.tensors.end()) {
+            fprintf(stderr, "[weights] DFlash2: unexpected keys in %s\n", df2_dir.c_str());
+            return false;
+        }
+
+        // Dedicated 512 MiB pinned residency arena for DFlash2 (~300 MiB used)
+        df2_arena = std::make_unique<ergo::MetalArena>(ctx, 512ull << 20, 512ull << 20, false, false);
+
+        auto dreq = [&](const std::string& name) -> const ergo::TensorInfo& {
+            auto it = didx.tensors.find(name);
+            if (it == didx.tensors.end()) {
+                fprintf(stderr, "[weights] DFlash2 FATAL: missing tensor %s\n", name.c_str());
+                std::abort();
+            }
+            return it->second;
+        };
+
+        std::vector<CopyJob> raw_jobs;
+        auto dcopy = [&](const std::string& name) -> ergo::Slice {
+            const auto& ti = dreq(name);
+            auto sl = df2_arena->alloc(ti.nbytes);
+            raw_jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr});
+            return sl;
+        };
+        auto dread_f32 = [&](const std::string& name) -> float {
+            const auto& ti = dreq(name);
+            float v = 1.0f;
+            int fd = ::open(ti.file_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                ::pread(fd, &v, sizeof(float), (off_t)ti.file_offset);
+                ::close(fd);
+            }
+            return v;
+        };
+        auto alloc_q4 = [&](uint32_t N, uint32_t K) -> Q4Mat {
+            Q4Mat q;
+            q.w = df2_arena->alloc((size_t)N * (K >> 3) * 4ull);
+            q.s = df2_arena->alloc((size_t)N * (K >> 6) * 2ull);
+            q.b = df2_arena->alloc((size_t)N * (K >> 6) * 2ull);
+            return q;
+        };
+
+        struct Nvfp4ToQ4Job {
+            std::string file_path;
+            uint64_t w_off, s_off;
+            uint32_t N, K;
+            float global_sc;
+            uint32_t* dst_w;
+            uint16_t* dst_s;
+            uint16_t* dst_b;
+        };
+        std::vector<Nvfp4ToQ4Job> q4_jobs;
+        auto add_q4_job = [&](const std::string& prefix, const Q4Mat& dst, uint32_t row_off, uint32_t N, uint32_t K) {
+            const auto& tw = dreq(prefix + ".weight");
+            const auto& ts = dreq(prefix + ".weight_scale");
+            float gsc = dread_f32(prefix + ".weight_scale_2");
+            q4_jobs.push_back({
+                tw.file_path, tw.file_offset, ts.file_offset, N, K, gsc,
+                (uint32_t*)dst.w.cpu_ptr + (size_t)row_off * (K >> 3),
+                (uint16_t*)dst.s.cpu_ptr + (size_t)row_off * (K >> 6),
+                (uint16_t*)dst.b.cpu_ptr + (size_t)row_off * (K >> 6)
+            });
+        };
+
+        dflash2.hidden_norm = dcopy("hidden_norm.weight");
+        dflash2.norm        = dcopy("norm.weight");
+        dflash2.pred_cb_w   = dcopy("candidate_selector.predecessor_codebook");
+        dflash2.pred_cb_s   = dcopy("candidate_selector.predecessor_codebook_scale");
+        dflash2.pred_global = dread_f32("candidate_selector.predecessor_codebook_scale_2");
+        dflash2.succ_cb_w   = dcopy("candidate_selector.successor_codebook");
+        dflash2.succ_cb_s   = dcopy("candidate_selector.successor_codebook_scale");
+        dflash2.succ_global = dread_f32("candidate_selector.successor_codebook_scale_2");
+
+        dflash2.fc          = alloc_q4(H, 4u * H);
+        dflash2.hidden_proj = alloc_q4(DF2_RANK, H);
+        add_q4_job("fc", dflash2.fc, 0, H, 4u * H);
+        add_q4_job("candidate_selector.hidden_projection", dflash2.hidden_proj, 0, DF2_RANK, H);
+
+        for (uint32_t i = 0; i < DF2_LAYERS; ++i) {
+            std::string p = "layers." + std::to_string(i) + ".";
+            auto& lw = dflash2.layers[i];
+            lw.input_layernorm          = dcopy(p + "input_layernorm.weight");
+            lw.post_attention_layernorm = dcopy(p + "post_attention_layernorm.weight");
+            lw.q_norm                   = dcopy(p + "self_attn.q_norm.weight");
+            lw.k_norm                   = dcopy(p + "self_attn.k_norm.weight");
+            lw.attn_conv_base           = dcopy(p + "attention_conv.base_kernel");
+            lw.attn_conv_proj           = dcopy(p + "attention_conv.kernel_projection.weight");
+            lw.mlp_conv_base            = dcopy(p + "mlp_conv.base_kernel");
+            lw.mlp_conv_proj            = dcopy(p + "mlp_conv.kernel_projection.weight");
+
+            lw.qkv_proj     = alloc_q4(6144u, H);
+            lw.o_proj       = alloc_q4(H, 4096u);
+            lw.gate_up_proj = alloc_q4(2u * DF2_INTER, H);
+            lw.down_proj    = alloc_q4(H, DF2_INTER);
+
+            add_q4_job(p + "self_attn.q_proj", lw.qkv_proj, 0u, 4096u, H);
+            add_q4_job(p + "self_attn.k_proj", lw.qkv_proj, 4096u, 1024u, H);
+            add_q4_job(p + "self_attn.v_proj", lw.qkv_proj, 5120u, 1024u, H);
+            add_q4_job(p + "self_attn.o_proj", lw.o_proj, 0u, H, 4096u);
+            add_q4_job(p + "mlp.gate_proj",    lw.gate_up_proj, 0u, DF2_INTER, H);
+            add_q4_job(p + "mlp.up_proj",      lw.gate_up_proj, DF2_INTER, DF2_INTER, H);
+            add_q4_job(p + "mlp.down_proj",    lw.down_proj, 0u, H, DF2_INTER);
+        }
+
+        // Parallel copy of raw BF16/codebook tensors + parallel NVFP4 -> Q4_G64 packing on <= 16 threads!
+        static constexpr float E2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        float e4m3_lut[256];
+        for (uint32_t b = 0; b < 256u; ++b) e4m3_lut[b] = fp8_e4m3_to_f32_host((uint8_t)b);
+
+        // Execute raw copies first (fast, ~80 MB total)
+        {
+            std::atomic<size_t> next_j{0};
+            uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, (uint32_t)raw_jobs.size()));
+            std::vector<std::thread> ths;
+            for (uint32_t t = 0; t < nt; ++t) {
+                ths.emplace_back([&]() {
+                    std::unordered_map<std::string, int> fds;
+                    std::vector<uint8_t> bounce(4u << 20);
+                    while (true) {
+                        size_t ji = next_j.fetch_add(1);
+                        if (ji >= raw_jobs.size()) break;
+                        const auto& j = raw_jobs[ji];
+                        auto it = fds.find(j.file_path);
+                        int fd = (it == fds.end()) ? (fds[j.file_path] = ::open(j.file_path.c_str(), O_RDONLY)) : it->second;
+                        if (fd < 0 || !ergo::SafetensorsIndex::pread_exact(fd, j.dst, j.nbytes, j.file_offset, bounce)) {
+                            fprintf(stderr, "[weights] DFlash2 pread failed\n");
+                            std::abort();
+                        }
+                    }
+                    for (auto& kv : fds) if (kv.second >= 0) ::close(kv.second);
+                });
+            }
+            for (auto& th : ths) th.join();
+        }
+
+        // Execute NVFP4 -> Q4_G64 direct decode & pack on 16 threads (zero BF16 temp buffer!)
+        {
+            std::atomic<size_t> next_j{0};
+            uint32_t nt = std::min<uint32_t>(16u, std::max<uint32_t>(1u, (uint32_t)q4_jobs.size()));
+            std::vector<std::thread> ths;
+            for (uint32_t t = 0; t < nt; ++t) {
+                ths.emplace_back([&]() {
+                    std::unordered_map<std::string, int> fds;
+                    std::vector<uint8_t> wbuf, sbuf;
+                    while (true) {
+                        size_t ji = next_j.fetch_add(1);
+                        if (ji >= q4_jobs.size()) break;
+                        const auto& j = q4_jobs[ji];
+                        auto it = fds.find(j.file_path);
+                        int fd = (it == fds.end()) ? (fds[j.file_path] = ::open(j.file_path.c_str(), O_RDONLY)) : it->second;
+                        size_t row_wb = j.K >> 1;
+                        size_t row_sb = j.K >> 4;
+                        size_t wbytes = (size_t)j.N * row_wb;
+                        size_t sbytes = (size_t)j.N * row_sb;
+                        wbuf.resize(wbytes);
+                        sbuf.resize(sbytes);
+                        if (::pread(fd, wbuf.data(), wbytes, (off_t)j.w_off) != (ssize_t)wbytes ||
+                            ::pread(fd, sbuf.data(), sbytes, (off_t)j.s_off) != (ssize_t)sbytes) {
+                            fprintf(stderr, "[weights] DFlash2 NVFP4 pread failed\n");
+                            std::abort();
+                        }
+                        const uint32_t n_g64 = j.K >> 6;
+                        const uint32_t w_stride = j.K >> 3;
+                        const double g_f64 = (double)j.global_sc;
+                        for (uint32_t r = 0; r < j.N; ++r) {
+                            const uint8_t* wr = wbuf.data() + (size_t)r * row_wb;
+                            const uint8_t* sr = sbuf.data() + (size_t)r * row_sb;
+                            uint32_t* dw = j.dst_w + (size_t)r * w_stride;
+                            uint16_t* ds = j.dst_s + (size_t)r * n_g64;
+                            uint16_t* db = j.dst_b + (size_t)r * n_g64;
+                            for (uint32_t g = 0; g < n_g64; ++g) {
+                                float vals[64];
+                                float mn = 1e30f, mx = -1e30f;
+                                for (uint32_t b4 = 0; b4 < 4u; ++b4) {
+                                    double sc = (double)e4m3_lut[sr[g * 4u + b4]] * g_f64;
+                                    const uint8_t* cb = wr + (g * 4u + b4) * 8u;
+                                    for (uint32_t bi = 0; bi < 8u; ++bi) {
+                                        uint8_t byte = cb[bi];
+                                        float v0 = (float)((double)E2M1[byte & 0xFu] * sc);
+                                        float v1 = (float)((double)E2M1[byte >> 4]   * sc);
+                                        vals[b4 * 16u + bi * 2u]      = v0;
+                                        vals[b4 * 16u + bi * 2u + 1u] = v1;
+                                        if (v0 < mn) mn = v0;
+                                        if (v0 > mx) mx = v0;
+                                        if (v1 < mn) mn = v1;
+                                        if (v1 > mx) mx = v1;
+                                    }
+                                }
+                                float sc = (mx - mn) / 15.0f;
+                                float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                                for (uint32_t w8 = 0; w8 < 8u; ++w8) {
+                                    uint32_t word = 0u;
+                                    for (uint32_t j8 = 0; j8 < 8u; ++j8) {
+                                        int q = (int)std::lrint((vals[w8 * 8u + j8] - mn) * inv);
+                                        q = std::clamp(q, 0, 15);
+                                        word |= ((uint32_t)q << (4u * j8));
+                                    }
+                                    dw[g * 8u + w8] = word;
+                                }
+                                ds[g] = f32_to_bf16(sc);
+                                db[g] = f32_to_bf16(mn);
+                            }
+                        }
+                    }
+                    for (auto& kv : fds) if (kv.second >= 0) ::close(kv.second);
+                });
+            }
+            for (auto& th : ths) th.join();
+        }
+
+        // Load optional 32K shortlist (df2-vocab-32k.u32) & gather SLC-resident Q4 unembed [32768, 2304]!
+        std::string map_path = df2_dir + "/df2-vocab-32k.u32";
+        if (dspark.loaded && ::access(map_path.c_str(), R_OK) == 0) {
+            int fd = ::open(map_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                off_t sz = ::lseek(fd, 0, SEEK_END);
+                if (sz > 0 && (sz % 4) == 0 && (size_t)(sz / 4) <= VOCAB) {
+                    uint32_t sv = (uint32_t)(sz / 4);
+                    dflash2.vocab_map = df2_arena->alloc((size_t)sv * 4ull);
+                    if (::pread(fd, dflash2.vocab_map.cpu_ptr, (size_t)sz, 0) == sz) {
+                        dflash2.q4_unembed_32k = alloc_q4(sv, H);
+                        const uint32_t* vm = (const uint32_t*)dflash2.vocab_map.cpu_ptr;
+                        const uint32_t* sw = (const uint32_t*)dspark.q4_unembed_w.cpu_ptr;
+                        const uint16_t* ss = (const uint16_t*)dspark.q4_unembed_s.cpu_ptr;
+                        const uint16_t* sb = (const uint16_t*)dspark.q4_unembed_b.cpu_ptr;
+                        uint32_t* dw = (uint32_t*)dflash2.q4_unembed_32k.w.cpu_ptr;
+                        uint16_t* ds = (uint16_t*)dflash2.q4_unembed_32k.s.cpu_ptr;
+                        uint16_t* db = (uint16_t*)dflash2.q4_unembed_32k.b.cpu_ptr;
+                        constexpr uint32_t W_STR = H >> 3;
+                        constexpr uint32_t G_STR = H >> 6;
+                        for (uint32_t i = 0; i < sv; ++i) {
+                            uint32_t tok = std::min(vm[i], VOCAB - 1u);
+                            std::memcpy(dw + (size_t)i * W_STR, sw + (size_t)tok * W_STR, W_STR * 4u);
+                            std::memcpy(ds + (size_t)i * G_STR, ss + (size_t)tok * G_STR, G_STR * 2u);
+                            std::memcpy(db + (size_t)i * G_STR, sb + (size_t)tok * G_STR, G_STR * 2u);
+                        }
+                        dflash2.has_shortlist = true;
+                        dflash2.shortlist_v = sv;
+                    }
+                }
+                ::close(fd);
+            }
+        }
+
+        dflash2.loaded = true;
+        dflash2.dir = df2_dir;
+        fprintf(stderr, "[weights] DFlash2 loaded from %s (%.1f/%.1f MiB, 32k_shortlist=%s [%u])\n",
+                df2_dir.c_str(),
+                (double)df2_arena->total_allocated_bytes() / (1024.0 * 1024.0),
+                (double)df2_arena->total_slab_bytes() / (1024.0 * 1024.0),
+                dflash2.has_shortlist ? "ON" : "OFF", dflash2.shortlist_v);
         return true;
     }
 };

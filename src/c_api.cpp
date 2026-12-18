@@ -108,4 +108,12 @@ void ink2_reset_stats(void* handle) {
     static_cast<ink2::Inkling2Engine*>(handle)->stats.reset();
 }
 
+const char* ink2_drafter_name(void* handle) {
+    if (!handle) return "none";
+    auto* eng = static_cast<ink2::Inkling2Engine*>(handle);
+    if (eng->use_dflash2()) return "dflash2";
+    if (eng->weights.dspark.loaded) return "dspark";
+    return "none";
+}
+
 } // extern "C"

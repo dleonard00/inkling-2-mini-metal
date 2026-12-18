@@ -11,7 +11,15 @@ cd "$DIR"
 HOST="${HOST:-${INKLING_MINI_HOST:-0.0.0.0}}"
 PORT="${PORT:-${INKLING_MINI_PORT:-8001}}"
 MODEL_ID="${MODEL_ID:-${INKLING_MINI_MODEL_ID:-Inkling-2-Mini}}"
-MODEL_DIR="${MODEL_DIR:-${INKLING_MINI_MODEL_DIR:-$HOME/models/thinking-machines/Inkling-2-Mini}}"
+if [[ -n "${MODEL_DIR:-${INKLING_MINI_MODEL_DIR:-}}" ]]; then
+  MODEL_DIR="${MODEL_DIR:-$INKLING_MINI_MODEL_DIR}"
+elif [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini" ]]; then
+  MODEL_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini"
+elif [[ -d "/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini" ]]; then
+  MODEL_DIR="/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini"
+else
+  MODEL_DIR="$HOME/models/thinking-machines/Inkling-2-Mini"
+fi
 DRAFT_K="${DRAFT_K:-${INKLING_MINI_DRAFT_K:-7}}"
 PEER_HOST="${PEER_HOST:-}"
 PEER_DIR="${PEER_DIR:-$DIR}"
@@ -45,7 +53,9 @@ Options:
   --model-dir PATH        Target model weights directory (default: $MODEL_DIR)
   --model-id NAME         Served OpenAI/Anthropic model ID (default: $MODEL_ID)
   --draft-k K             DSpark draft horizon K (default: $DRAFT_K)
-  --no-dspark             Disable DSpark speculative decoding (pure AR)
+  --no-dspark             Disable speculative decoding (pure AR)
+  --dflash2-dir PATH      Explicit DFlash2 drafter directory (auto-detected if omitted)
+  --no-dflash2            Force embedded DSpark instead of external DFlash2
   --bf16-head             Use BF16 DSpark draft head instead of Q4
   --no-bayes-pruner       Disable Bayes-optimal verify-depth pruner
   --q4-markov             Quantize DSpark Markov head to Q4
@@ -66,13 +76,19 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     start|run|stop|restart|status)
       CMD="$1"; shift ;;
+    bottom)
+      shift ;;
+    tops)
+      PEER_HOST="tops-mac-studio"; shift ;;
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --draft-k) DRAFT_K="$2"; shift 2 ;;
-    --no-dspark|--bf16-head|--no-bayes-pruner|--q4-markov)
+    --no-dspark|--no-dflash2|--bf16-head|--no-bayes-pruner|--q4-markov)
       EXTRA_ARGS+=("$1"); shift ;;
+    --dflash2-dir)
+      EXTRA_ARGS+=("--dflash2-dir" "$2"); shift 2 ;;
     --peer-host) PEER_HOST="$2"; shift 2 ;;
     --peer-dir) PEER_DIR="$2"; shift 2 ;;
     --peer-url) PEER_URL="$2"; shift 2 ;;

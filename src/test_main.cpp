@@ -148,6 +148,15 @@ int main(int argc, char** argv) {
         uint32_t p4ids[5]; float p4vals[5]; eng.get_top5(0, p4ids, p4vals);
         printf("[Prefill 4096] %.3fs = %.1f tok/s | top3=(%u,%.2f) (%u,%.2f) (%u,%.2f)\n",
                tp, 4096.0 / tp, p4ids[0], p4vals[0], p4ids[1], p4vals[1], p4ids[2], p4vals[2]);
+        for (uint32_t plen : {8192u, 16384u}) {
+            std::vector<uint32_t> px(plen);
+            for (uint32_t i = 0; i < plen; ++i) px[i] = 1000u + (i * 37u) % 50000u;
+            eng.reset_slot(0);
+            auto tpx0 = std::chrono::steady_clock::now();
+            (void)eng.prefill(0, px.data(), plen, 0.0f, 1.0f, 0, true);
+            double tpx = std::chrono::duration<double>(std::chrono::steady_clock::now() - tpx0).count();
+            printf("[Prefill %u] %.3fs = %.1f tok/s (barriers=%u)\n", plen, tpx, (double)plen / tpx, eng.last_fwd_barriers);
+        }
     }
 
     if (run_c4) {

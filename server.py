@@ -94,6 +94,8 @@ class Inkling2MetalLib:
 
         self.lib.ink2_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
         self.lib.ink2_get_stats.restype = None
+        self.lib.ink2_drafter_name.argtypes = [ctypes.c_void_p]
+        self.lib.ink2_drafter_name.restype = ctypes.c_char_p
 
         self.handle = self.lib.ink2_create(
             model_dir.encode("utf-8"),
@@ -104,6 +106,12 @@ class Inkling2MetalLib:
             raise RuntimeError("ink2_create failed")
         self.lib.ink2_set_dspark(self.handle, draft_k, 1 if use_q4_head else 0)
         self.lib.ink2_set_opt(self.handle, 1 if use_bayes_pruner else 0, 1 if use_q4_markov else 0)
+
+    def drafter_name(self) -> str:
+        if not self.handle:
+            return "none"
+        raw = self.lib.ink2_drafter_name(self.handle)
+        return raw.decode("utf-8") if raw else "none"
 
     def stats(self) -> Dict[str, Any]:
         arr = (ctypes.c_double * 6)()
@@ -238,8 +246,8 @@ class Scheduler:
                 # Hits BOTH exact-repeat AND tail-question/multi-turn warm queries with ~50-65ms warm TTFT!
                 # Also avoid crossing a MAX_M=4096 chunk boundary by <=256 tokens (saves an entire 18 GB weight pass!).
                 save_len = len(pids) - 32
-                rem_mod = save_len % 4096
-                if save_len > 4096 and 0 < rem_mod <= 256:
+                rem_mod = save_len % 8192
+                if save_len > 8192 and 0 < rem_mod <= 256:
                     save_len -= rem_mod
                 if save_len >= 256:
                     arr_pre = (ctypes.c_uint32 * save_len)(*pids[:save_len])
@@ -400,7 +408,7 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "model": model_id, "dspark": enable_dspark, "stats": engine.stats()}
+        return {"status": "ok", "model": model_id, "drafter": engine.drafter_name(), "dspark": enable_dspark, "stats": engine.stats()}
 
     @app.get("/v1/models")
     async def models():
@@ -624,6 +632,8 @@ def main():
     p.add_argument("--metallib", default=str(Path(__file__).parent / "metal/kernels_inkling2.metal"), help="Path to Metal shader source or metallib")
     p.add_argument("--dylib", default=str(Path(__file__).parent / "build/libinkling2_mini_metal.dylib"), help="Path to compiled libinkling2_mini_metal.dylib")
     p.add_argument("--model-id", default=os.environ.get("MODEL_ID") or os.environ.get("INKLING_MINI_MODEL_ID") or "Inkling-2-Mini", help="Served model ID")
+    p.add_argument("--dflash2-dir", default="", help="Path to optional DFlash2 drafter directory (auto-detected if omitted)")
+    p.add_argument("--no-dflash2", action="store_true", help="Force embedded DSpark instead of external DFlash2")
     p.add_argument("--no-dspark", action="store_true", help="Disable DSpark speculative decoding (pure AR)")
     p.add_argument("--draft-k", type=int, default=int(os.environ.get("DRAFT_K") or 7), help="DSpark speculative draft horizon K (1..7)")
     p.add_argument("--bf16-head", action="store_true", help="Keep DSpark draft head in BF16 instead of Q4")
@@ -635,6 +645,10 @@ def main():
     p.add_argument("--tree-penalty-ms", type=float, default=None, help="Override INK_TREE_PENALTY_MS MoE extra-expert penalty (ms)")
     a = p.parse_args()
 
+    if a.dflash2_dir:
+        os.environ["INK_DFLASH2_DIR"] = a.dflash2_dir
+    if a.no_dflash2:
+        os.environ["INK_NO_DFLASH2"] = "1"
     if a.max_tree_br is not None:
         os.environ["INK_MAX_TREE_BR"] = str(a.max_tree_br)
     if a.max_tree_b is not None:

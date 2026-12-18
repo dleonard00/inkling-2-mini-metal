@@ -148,7 +148,7 @@ async def run_all(args):
         ms = (await cl.get(f"{url}/v1/models", timeout=10.0)).json()
         model_ids = [m["id"] for m in ms.get("data", [])]
         model = args.model or (model_ids[0] if model_ids else "Inkling-2-Mini")
-        print(f"[1/8] Cold start: {cold_start_s:.2f}s | RSS={rss_start:.2f} GiB | swap={swap_start:.1f} MB | models={model_ids}", flush=True)
+        print(f"[1/8] Cold start: {cold_start_s:.2f}s | RSS={rss_start:.2f} GiB | swap={swap_start:.1f} MB | drafter={h.get('drafter', 'unknown')} | models={model_ids}", flush=True)
 
         # Warmup
         await stream_chat(cl, url, model, [{"role": "user", "content": "What is 6 * 7? Reply with just the number."}], max_tokens=16, temperature=0.0)
@@ -207,6 +207,13 @@ async def run_all(args):
         r4w = await stream_chat(cl, url, model, [{"role": "system", "content": sys4}, {"role": "user", "content": "Repeat the exact Sector 9 code from the archive."}], max_tokens=192, temperature=0.0)
         n4w_pass = "ZIRCON-8842-NOVA" in (r4w["content"] + r4w["reasoning"])
         print(f"      4K Warm (sys+new Q): ttft={r4w['ttft_s']*1e3:.1f}ms cached={r4w['cached']}/{r4w['ptoks']} pass={n4w_pass}", flush=True)
+
+        # 8K Cold Prefill + Needle (single-chunk MAX_M=8192)
+        sys8 = make_haystack(42000, 50, "TITAN-6104-VEGA")
+        r8c = await stream_chat(cl, url, model, [{"role": "system", "content": sys8}, {"role": "user", "content": "What is the Sector 9 authorization code? Reply with ONLY the code."}], max_tokens=192, temperature=0.0)
+        n8_pass = "TITAN-6104-VEGA" in (r8c["content"] + r8c["reasoning"])
+        pf8_tps = (r8c["ptoks"] or 8192) / max(r8c["ttft_s"], 1e-4)
+        print(f"      8K Cold : {pf8_tps:.1f} tok/s (ttft={r8c['ttft_s']:.3f}s, ptoks={r8c['ptoks']}) needle={n8_pass} got={r8c['content'].strip()!r}", flush=True)
 
         # [6/8] 16K Cold + 3/3 16K Needle + 16K Warm Prefix Cache
         print("[6/8] 16K Cold Prefill + 3/3 16K Needle (10%, 50%, 90%) + 16K Warm...", flush=True)
@@ -280,7 +287,7 @@ async def run_all(args):
     rss_end = get_rss_gib(args.port)
     swap_delta = max(0.0, round(get_swap_mb() - swap_start, 1))
     n16_ok = sum(1 for x in needles_16k if x["pass"])
-    all_pass = bool(n4_pass and n4w_pass and n16_ok == 3 and n16w_pass and th_pass and ant_ns_pass and ant_st_pass and swap_delta == 0.0)
+    all_pass = bool(n4_pass and n4w_pass and n8_pass and n16_ok == 3 and n16w_pass and th_pass and ant_ns_pass and ant_st_pass and swap_delta == 0.0)
 
     out = {
         "host": socket.gethostname(),
@@ -300,7 +307,9 @@ async def run_all(args):
         "c4_t0": {"agg_e2e": round(c4_t0_agg, 2), "sum_dec": round(c4_t0_sum_dec, 2), "toks": c4_t0_tot, "wall_s": round(w4_0, 2)},
         "c4_t06": {"agg_e2e": round(c4_t06_agg, 2), "sum_dec": round(c4_t06_sum_dec, 2), "toks": c4_t06_tot, "wall_s": round(w4_6, 2)},
         "pf_4k_cold": {"toks_s": round(pf4_tps, 1), "ttft_s": round(r4c["ttft_s"], 3), "ptoks": r4c["ptoks"], "needle_pass": n4_pass},
+        "drafter": h.get("drafter", "unknown"),
         "pf_4k_warm": {"ttft_ms": round(r4w["ttft_s"]*1e3, 1), "cached": f"{r4w['cached']}/{r4w['ptoks']}", "pass": n4w_pass},
+        "pf_8k_cold": {"toks_s": round(pf8_tps, 1), "ttft_s": round(r8c["ttft_s"], 3), "ptoks": r8c["ptoks"], "needle_pass": n8_pass},
         "pf_16k_cold_med": round(statistics.median([x["toks_s"] for x in needles_16k]), 1),
         "pf_16k_needles": needles_16k,
         "needle_16k_pass": f"{n16_ok}/3",
