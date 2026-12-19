@@ -417,6 +417,8 @@ public:
     std::vector<uint32_t> prefix_tokens;
     std::thread worker_thread;
 
+    std::atomic<uint32_t> inflight_tok{0};
+    std::atomic<uint32_t> open_conns{0};
     // Lock-free atomic stats snapshots for /health
     std::atomic<double> st_total_ms{0.0}, st_bank0_ms{0.0}, st_bank1_ms{0.0}, st_prop_ms{0.0};
     std::atomic<uint64_t> st_acc{0}, st_prop{0}, st_emitted{0}, st_cycles{0}, st_ng_hits{0}, st_ng_acc{0};
@@ -532,86 +534,186 @@ public:
         return (fb >= 256u) ? fb : 0u;
     }
 
+    bool has_prefix_hit(const std::vector<uint32_t>& pids) const {
+        if (!prefix_tokens.empty() && pids.size() > prefix_tokens.size() &&
+            std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0)
+            return true;
+        return false;
+    }
+
     void admit_pending() {
         while (active.size() < max_active) {
-            std::shared_ptr<GenRequest> req;
+            std::vector<std::shared_ptr<GenRequest>> to_admit;
+            uint32_t free_cnt = (uint32_t)(max_active - active.size());
             {
                 std::unique_lock<std::mutex> lk(pend_mu);
-                if (active.empty()) {
+                if (active.empty() && pending.empty() && !stop_flag.load()) {
                     pend_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
                         return !pending.empty() || stop_flag.load();
                     });
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                req = pending.front();
-                pending.pop_front();
+
+                // Zero-penalty burst coalescing: 0.00ms on c1 (open_conns<=1 & inflight_tok==0); packs c2..c8 bursts!
+                uint32_t oc = open_conns.load(std::memory_order_acquire);
+                uint32_t target_bat = std::min(free_cnt, std::max(oc, 1u));
+                if (pending.size() < free_cnt &&
+                    (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                    while (!stop_flag.load() && pending.size() < free_cnt) {
+                        uint32_t itok = inflight_tok.load(std::memory_order_acquire);
+                        uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
+                        uint32_t cur_tgt = std::min(free_cnt, std::max(cur_oc, 1u));
+                        if (itok == 0u && pending.size() >= cur_tgt) break;
+                        if (pend_cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+                    }
+                }
+                if (stop_flag.load()) return;
+                while (!pending.empty() && to_admit.size() < free_cnt) {
+                    auto r = pending.front();
+                    pending.pop_front();
+                    if (!r->cancelled.load(std::memory_order_relaxed)) to_admit.push_back(std::move(r));
+                }
             }
-            if (req->cancelled.load(std::memory_order_relaxed)) continue;
+            if (to_admit.empty()) break;
 
-            int free_slot = find_free_slot();
-            if (free_slot < 0) {
-                std::lock_guard<std::mutex> lk(pend_mu);
-                pending.push_front(req);
-                break;
+            std::vector<std::shared_ptr<GenRequest>> bat_reqs;
+            std::vector<std::shared_ptr<GenRequest>> single_reqs;
+            uint32_t bat_toks = 0u;
+            for (auto& req : to_admit) {
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                if (plen > 0u && plen <= 256u && bat_toks + plen <= 2048u && !has_prefix_hit(req->prompt_ids)) {
+                    bat_reqs.push_back(std::move(req));
+                    bat_toks += plen;
+                } else {
+                    single_reqs.push_back(std::move(req));
+                }
             }
-            uint32_t sid = (uint32_t)free_slot;
-            if (sid == prefix_slot) {
-                prefix_tokens.clear();
-            }
-
-            const auto& pids = req->prompt_ids;
-            uint32_t plen = (uint32_t)pids.size();
-            uint32_t cached = 0;
-            const uint32_t* rem_ptr = pids.data();
-            uint32_t rem_len = plen;
-
-            if (!prefix_tokens.empty() && sid != prefix_slot &&
-                plen > (uint32_t)prefix_tokens.size() &&
-                std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0) {
-                cached = (uint32_t)prefix_tokens.size();
-                eng->copy_slot_state(prefix_slot, sid, cached);
-                rem_ptr = pids.data() + cached;
-                rem_len = plen - cached;
-            } else {
-                eng->reset_slot(sid);
+            if (bat_reqs.size() == 1u) {
+                single_reqs.insert(single_reqs.begin(), std::move(bat_reqs[0]));
+                bat_reqs.clear();
             }
 
-            // Single-pass checkpoint inside the SAME prefill pass (zero extra weight pass!)
-            uint32_t save_len = 0;
-            if (cached == 0u && plen >= 512u && sid != prefix_slot && active.find(prefix_slot) == active.end()) {
-                save_len = choose_prefix_save_len(pids);
+            // 1. Batched multi-slot cold prefill (2..8 simultaneous cold short prompts in ONE 48-visit GPU pass!)
+            if (bat_reqs.size() >= 2u) {
+                uint32_t n_bat = (uint32_t)bat_reqs.size();
+                uint32_t sids[Inkling2Engine::MAX_SLOTS];
+                float temps[Inkling2Engine::MAX_SLOTS], top_ps[Inkling2Engine::MAX_SLOTS];
+                int top_ks[Inkling2Engine::MAX_SLOTS];
+                uint64_t seeds[Inkling2Engine::MAX_SLOTS];
+                uint32_t first_toks[Inkling2Engine::MAX_SLOTS];
+                std::vector<const std::vector<uint32_t>*> prompts(n_bat);
+                std::vector<ActiveSlot> sls(n_bat);
+
+                uint32_t taken = 0u;
+                for (uint32_t i = 0u; i < n_bat; ++i) {
+                    int fs = -1;
+                    for (uint32_t s = 0u; s < max_active; ++s) {
+                        if (active.find(s) != active.end()) continue;
+                        bool used = false;
+                        for (uint32_t j = 0u; j < taken; ++j) if (sids[j] == s) { used = true; break; }
+                        if (!used) { fs = (int)s; break; }
+                    }
+                    if (fs < 0) break;
+                    uint32_t sid = (uint32_t)fs;
+                    if (sid == prefix_slot) prefix_tokens.clear();
+                    sids[taken] = sid;
+                    prompts[taken] = &bat_reqs[i]->prompt_ids;
+                    temps[taken] = bat_reqs[i]->temperature;
+                    top_ps[taken] = bat_reqs[i]->top_p;
+                    top_ks[taken] = bat_reqs[i]->top_k;
+                    seeds[taken] = bat_reqs[i]->seed;
+
+                    ActiveSlot& sl = sls[taken];
+                    sl.slot_id = sid;
+                    sl.req = bat_reqs[i];
+                    sl.prompt_tokens = (uint32_t)bat_reqs[i]->prompt_ids.size();
+                    sl.cached_tokens = 0u;
+                    sl.gen_tokens = 0u;
+                    sl.dspark_ready = enable_dspark;
+                    taken++;
+                }
+                if (taken >= 2u) {
+                    prompts.resize(taken);
+                    eng->prefill_batch_cold(sids, prompts, temps, top_ps, top_ks, seeds, enable_dspark, first_toks);
+                    for (uint32_t i = 0u; i < taken; ++i) {
+                        sls[i].last_tok = first_toks[i];
+                        bool done_now = handle_tokens(sls[i], &first_toks[i], 1);
+                        if (!done_now) active[sids[i]] = std::move(sls[i]);
+                    }
+                    sync_stats();
+                } else {
+                    for (auto& r : bat_reqs) single_reqs.push_back(std::move(r));
+                }
             }
 
-            if (req->temperature > 0.0f) {
-                eng->rng.seed((uint32_t)req->seed);
-            }
+            // 2. Single-slot prefill (prefix-cached, long prompts, or c1)
+            for (auto& req : single_reqs) {
+                int free_slot = find_free_slot();
+                if (free_slot < 0) {
+                    std::lock_guard<std::mutex> lk(pend_mu);
+                    pending.push_front(req);
+                    break;
+                }
+                uint32_t sid = (uint32_t)free_slot;
+                if (sid == prefix_slot) {
+                    prefix_tokens.clear();
+                }
 
-            uint32_t first_tok = eng->prefill(
-                sid, rem_ptr, rem_len,
-                req->temperature, req->top_p, req->top_k,
-                enable_dspark, nullptr, save_len
-            );
+                const auto& pids = req->prompt_ids;
+                uint32_t plen = (uint32_t)pids.size();
+                uint32_t cached = 0u;
+                const uint32_t* rem_ptr = pids.data();
+                uint32_t rem_len = plen;
+                uint32_t first_tok = 0u;
+                if (!prefix_tokens.empty() && sid != prefix_slot &&
+                    plen > (uint32_t)prefix_tokens.size() &&
+                    std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0) {
+                    cached = (uint32_t)prefix_tokens.size();
+                    eng->copy_slot_state(prefix_slot, sid, cached);
+                    rem_ptr = pids.data() + cached;
+                    rem_len = plen - cached;
+                } else {
+                    eng->reset_slot(sid);
+                }
 
-            ActiveSlot sl;
-            sl.slot_id = sid;
-            sl.req = req;
-            sl.prompt_tokens = plen;
-            sl.cached_tokens = cached;
-            sl.gen_tokens = 0;
-            sl.last_tok = first_tok;
-            sl.dspark_ready = enable_dspark;
+                uint32_t save_len = 0u;
+                {
+                    if (cached == 0u && plen >= 512u && sid != prefix_slot && active.find(prefix_slot) == active.end()) {
+                        save_len = choose_prefix_save_len(pids);
+                    }
+                    if (req->temperature > 0.0f) {
+                        eng->rng.seed((uint32_t)req->seed);
+                    }
+                    first_tok = eng->prefill(
+                        sid, rem_ptr, rem_len,
+                        req->temperature, req->top_p, req->top_k,
+                        enable_dspark, nullptr, save_len
+                    );
+                }
 
-            // Emit first token to HTTP SSE stream IMMEDIATELY BEFORE deferred GPU prefix snapshot!
-            bool done_now = handle_tokens(sl, &first_tok, 1);
+                ActiveSlot sl;
+                sl.slot_id = sid;
+                sl.req = req;
+                sl.prompt_tokens = plen;
+                sl.cached_tokens = cached;
+                sl.gen_tokens = 0u;
+                sl.last_tok = first_tok;
+                sl.dspark_ready = enable_dspark;
 
-            if (save_len > 0u) {
-                eng->commit_prefix_checkpoint(sid, prefix_slot, save_len);
-                prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
-            }
-            sync_stats();
-            if (!done_now) {
-                active[sid] = std::move(sl);
+                // Emit first token to HTTP SSE stream IMMEDIATELY BEFORE deferred GPU prefix snapshot!
+                bool done_now = handle_tokens(sl, &first_tok, 1);
+
+                if (save_len > 0u) {
+                    eng->commit_prefix_checkpoint(sid, prefix_slot, save_len);
+                    prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
+                }
+                sync_stats();
+                if (!done_now) {
+                    active[sid] = std::move(sl);
+                }
             }
         }
     }
@@ -967,8 +1069,15 @@ static std::string format_tool_calls_json(const std::vector<std::string>& raw_ca
     return out;
 }
 
+struct TokGuard {
+    std::atomic<uint32_t>& cnt;
+    explicit TokGuard(std::atomic<uint32_t>& c) : cnt(c) { cnt.fetch_add(1u, std::memory_order_acq_rel); }
+    ~TokGuard() { cnt.fetch_sub(1u, std::memory_order_acq_rel); }
+};
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+    ParsedPrompt pp;
+    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "openai"); }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1129,7 +1238,8 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
+    ParsedPrompt pp;
+    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "completions"); }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1232,7 +1342,8 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+    ParsedPrompt pp;
+    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic"); }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1372,6 +1483,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static void handle_client(int fd, ServerCtx* sc) {
+    TokGuard conn_guard(sc->worker->open_conns);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     std::string rbuf;

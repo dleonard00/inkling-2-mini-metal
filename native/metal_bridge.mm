@@ -679,6 +679,14 @@ uint64_t mm_cmd_submit_async(MMContext* ctx) {
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     if (!ctx || ticket == 0) return -1;
     if (ctx->event.signaledValue >= ticket) return 0;
+    uint64_t spin_start = monotonic_ns();
+    while (ctx->event.signaledValue < ticket) {
+        if ((monotonic_ns() - spin_start) > 15000000ULL) break;
+        #if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+        #endif
+    }
+    if (ctx->event.signaledValue >= ticket) return 0;
     BOOL ok = [ctx->event waitUntilSignaledValue:ticket timeoutMS:60000];
     if (!ok) {
         fprintf(stderr, "[metal] FATAL: GPU wait timeout (60s) waiting for ticket=%llu (signaled=%llu)\n",

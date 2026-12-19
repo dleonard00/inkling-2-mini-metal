@@ -67,7 +67,7 @@ Options:
 Environment variables:
   MODEL_DIR / INKLING_MINI_MODEL_DIR, HOST / INKLING_MINI_HOST, PORT / INKLING_MINI_PORT,
   MODEL_ID / INKLING_MINI_MODEL_ID, DRAFT_K, PEER_HOST, PEER_DIR, PEER_URL,
-  INK_MAX_TREE_BR, INK_MAX_TREE_B, INK_C4_MAX_M, INK_TREE_PENALTY_MS
+  INK_MAX_TREE_BR, INK_MAX_TREE_B, INK_C4_MAX_M, INK_C8_MAX_M, INK_MOE_NAX_MIN_M, INK_TREE_PENALTY_MS
 EOF
 }
 
@@ -126,10 +126,15 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
+METALLIB_PATH="$DIR/build/inkling2_mini.metallib"
 ensure_built() {
   if [[ ! -f "$DIR/build/inkling2_mini.metallib" ]]; then
-    echo "Building inkling2_mini.metallib..."
-    make -j8 metallib
+    if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+      echo "Building inkling2_mini.metallib..."
+      make -j8 metallib
+    else
+      METALLIB_PATH="$DIR/metal/kernels_inkling2.metal"
+    fi
   fi
   if [[ "${INKLING_USE_PYTHON_SERVER:-0}" == "1" ]]; then
     if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
@@ -153,22 +158,22 @@ cmd_start() {
   fi
   ensure_built
   if [[ "${INKLING_USE_PYTHON_SERVER:-0}" == "1" ]]; then
-    nohup "$PYTHON_BIN" "$DIR/server.py" \
+    nohup caffeinate -dims "$PYTHON_BIN" "$DIR/server.py" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \
-      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --metallib "$METALLIB_PATH" \
       --draft-k "$DRAFT_K" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$DIR/build/inkling2-mini-http" \
+    nohup caffeinate -dims "$DIR/build/inkling2-mini-http" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \
       --repo-dir "$DIR" \
       --python "$PYTHON_BIN" \
-      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --metallib "$METALLIB_PATH" \
       --draft-k "$DRAFT_K" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
       </dev/null >>"$LOG_FILE" 2>&1 &
@@ -193,7 +198,7 @@ cmd_run() {
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \
-      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --metallib "$METALLIB_PATH" \
       --draft-k "$DRAFT_K" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   else
@@ -203,7 +208,7 @@ cmd_run() {
       --model-id "$MODEL_ID" \
       --repo-dir "$DIR" \
       --python "$PYTHON_BIN" \
-      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --metallib "$METALLIB_PATH" \
       --draft-k "$DRAFT_K" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   fi

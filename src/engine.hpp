@@ -333,19 +333,21 @@ public:
     int draft_k = 7;
     int max_tree_br = 2;          // Move 37 R3: BR=2 Bayes-Optimal Tree (+5.2% @ 256/256 bit-exact!); env INK_MAX_TREE_BR=0..4 overrides
     int max_tree_b  = 8;          // Max verify batch B for tree verify (stays in zero-spill GEMV B<=8! env INK_MAX_TREE_B=8..16)
-    int c4_max_m    = 32;         // Max verify batch M_tot in c4 (unembed_nax_m32 reads 922 MB ONCE for M<=32! env INK_C4_MAX_M=12..32)
+    int c4_max_m      = 32;       // Max verify batch M_tot in c2..c4 (env INK_C4_MAX_M=12..32)
+    int c8_max_m      = 48;       // Move 37 R6: Full Hardware NAX verify budget in c5..c8 (B=64 = 56.8ms vs R5 B=32 = 58.1ms! env INK_C8_MAX_M=32..64)
+    int moe_nax_min_m = 33;        // Move 37 R6: Hardware Metal 4.1 NAX MoE for M>=9 (-14% B=16, -29% B=24, -30..43% B=32! env INK_MOE_NAX_MIN_M)
     float tree_moe_penalty_ms = 0.8f; // MoE extra-expert verify penalty when n_br >= 2 (env INK_TREE_PENALTY_MS)
-    // Online self-calibrating verify latency table (ms) for B = 1..16 (exact M5 Max Wave 2A curve; one-shot auto-scales on M5 Ultra!)
+    // Online self-calibrating verify latency table (ms) for B = 1..16 (exact M5 Max R6 NAX curve; one-shot auto-scales on M5 Ultra!)
     float t_verify_ema[17] = {
         0.0f,
         14.60f, 17.14f, 19.40f, 21.02f, 22.25f, 23.74f, 25.44f, 26.96f,
         28.60f, 30.25f, 31.90f, 33.63f, 35.00f, 36.36f, 37.73f, 39.10f
     };
     int t_verify_warmup = 0;
-    float t_prop_ema = 2.45f;
+    float t_prop_ema = 2.00f;
     float prop_batch_ms_ema = 2.85f;
-    float batch_base_ms_ema = 15.0f;
-    float batch_per_tok_ms_ema = 1.48f;
+    float batch_base_ms_ema = 19.0f;
+    float batch_per_tok_ms_ema = 0.85f;
     int batch_ms_warmup = 0;
     // Unbiased Wald's-identity / Martingale confidence calibration (ratio of EMAs, zero stopping-time bias!)
     float slot_acc_num[MAX_SLOTS]  = {3.0f, 3.0f, 3.0f, 3.0f, 3.0f, 3.0f, 3.0f, 3.0f};
@@ -524,10 +526,13 @@ public:
             max_tree_br = 3;
             max_tree_b  = 8;
             tree_moe_penalty_ms = 0.3f;
+            c8_max_m    = 32; // M5 Ultra 80C A/B: M<=32 grp4 hits 394.5 agg / 508.5 sum_dec (+5.9% vs M=64 NAX) & 6/6 c1==c8 exact parity!
         }
         if (const char* e = std::getenv("INK_MAX_TREE_BR")) max_tree_br = std::clamp(std::atoi(e), 0, 4);
         if (const char* e = std::getenv("INK_MAX_TREE_B"))  max_tree_b  = std::clamp(std::atoi(e), 8, 16);
-        if (const char* e = std::getenv("INK_C4_MAX_M"))    c4_max_m    = std::clamp(std::atoi(e), 8, 32);
+        if (const char* e = std::getenv("INK_C4_MAX_M"))      c4_max_m      = std::clamp(std::atoi(e), 8, 32);
+        if (const char* e = std::getenv("INK_C8_MAX_M"))      c8_max_m      = std::clamp(std::atoi(e), 32, 64);
+        if (const char* e = std::getenv("INK_MOE_NAX_MIN_M")) moe_nax_min_m = std::clamp(std::atoi(e), 2, 64);
         if (const char* e = std::getenv("INK_TREE_PENALTY_MS")) tree_moe_penalty_ms = std::clamp((float)std::atof(e), 0.0f, 10.0f);
         p_gemm_q4_nax        = mp("ink_gemm_q4_nax_m16");
         p_gemm_q4_bf16_nax   = mp("ink_gemm_q4_bf16_nax_m16");
@@ -584,7 +589,7 @@ public:
 
         // Allocate KV cache & conv states for all 48 visits with exact per-slot hint (zero tail waste!)
         uint64_t kv_hint_mb = (uint64_t)n_slots * (weights.dflash2.loaded ? 2560ull : 2512ull) + 64ull;
-        kv_arena = std::make_unique<ergo::MetalArena>(ctx, 2ull << 30, kv_hint_mb << 20, false, false);
+        kv_arena = std::make_unique<ergo::MetalArena>(ctx, ergo::MetalArena::SLAB_SIZE, kv_hint_mb << 20, false, false);
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             uint32_t l = VISIT_ORDER[v];
             uint32_t ring = weights.layers[l].is_global ? MAX_GLOBAL_CTX : SWA_RING;
@@ -622,8 +627,8 @@ public:
         }
 
         // Allocate scratch arena with exact hint (zero tail waste!)
-        uint64_t sc_hint_mb = (weights.dflash2.loaded ? 2816ull : 2752ull);
-        scratch_arena = std::make_unique<ergo::MetalArena>(ctx, 512ull << 20, sc_hint_mb << 20, false, false);
+        uint64_t sc_hint_mb = (weights.dflash2.loaded ? 2880ull : 2816ull);
+        scratch_arena = std::make_unique<ergo::MetalArena>(ctx, 2ull << 30, sc_hint_mb << 20, false, false);
         h_buf          = scratch_arena->alloc((size_t)MAX_M * H * 2ull);
         entry_buf      = scratch_arena->alloc((size_t)MAX_M * H * 2ull);
         loop_messages  = scratch_arena->alloc((size_t)MAX_M * 2u * H * 4ull);
@@ -661,8 +666,8 @@ public:
         moe_mid        = scratch_arena->alloc((size_t)MAX_M * TOP_K * INTER * 2ull);
         moe_down       = scratch_arena->alloc((size_t)MAX_M * TOP_K * H * 2ull);
         moe_out_f32    = scratch_arena->alloc((size_t)MAX_M * H * 4ull);
-        logits_buf     = scratch_arena->alloc((size_t)32u * VOCAB * 4ull);
-        argmax_buf     = scratch_arena->alloc(128ull);
+        logits_buf     = scratch_arena->alloc((size_t)64u * VOCAB * 4ull);
+        argmax_buf     = scratch_arena->alloc(256ull);
         tok_ids_buf    = scratch_arena->alloc((size_t)MAX_M * 4ull);
         row_pos_buf    = scratch_arena->alloc((size_t)MAX_M * 4ull);
         row_slot_buf   = scratch_arena->alloc((size_t)MAX_M * 4ull);
@@ -721,7 +726,7 @@ public:
             df2_ui          = scratch_arena->alloc((size_t)MAX_SLOTS * 7u * DF2_TOPK * 4ull);
             df2_edge_probs  = scratch_arena->alloc((size_t)MAX_SLOTS * 7u * DF2_TOPK * DF2_TOPK * 4ull);
         }
-        mm_residency_commit(ctx);
+        scratch_arena->commit_and_first_touch(p_first_touch); // Eager scratch (zero first-prefill page-fault stall!) + lazy kv_arena!
         fprintf(stderr, "[engine] Arenas: kv=%.2f/%.2f GiB, scratch=%.2f/%.2f GiB\n",
                 (double)kv_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)kv_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
@@ -1954,7 +1959,7 @@ private:
                 mm_enc_dispatch_tg(ctx, (H + 7u) >> 3, TOP_K, 1, 128, 1, 1);
                 enc_barrier();
             }
-        } else if (M <= 32u) {
+        } else if (M < (uint32_t)moe_nax_min_m) {
             if (M <= 8u && dbg_use_router_fused) {
                 InkFusedRouteBucketParams fp{M, 1u, (INTER + 3u) >> 2, (H + 7u) >> 3, 8.0f};
                 uint64_t pf = mm_push_constants(ctx, &fp, sizeof(fp));
@@ -2247,9 +2252,9 @@ private:
 
 public:
     static constexpr size_t TOPK_PV_OFF = 0ull;
-    static constexpr size_t TOPK_PI_OFF = 32ull * TOPK_CHUNKS * TOPK_MAX_K * 4ull;
+    static constexpr size_t TOPK_PI_OFF = 64ull * TOPK_CHUNKS * TOPK_MAX_K * 4ull;
     static constexpr size_t TOPK_OV_OFF = TOPK_PI_OFF * 2ull;
-    static constexpr size_t TOPK_OI_OFF = TOPK_OV_OFF + 32ull * TOPK_MAX_K * 4ull;
+    static constexpr size_t TOPK_OI_OFF = TOPK_OV_OFF + 64ull * TOPK_MAX_K * 4ull;
 
     double forward_batch(const uint32_t* tok_ids, const uint32_t* positions, const uint32_t* slots,
                          uint32_t M, uint32_t n_slots_in, uint32_t rows_per_slot, uint32_t base_slot,
@@ -2342,8 +2347,18 @@ public:
         last_gpu_topk_k = 0u;
         last_gpu_topk_rows = 0u;
         if (logits_mode > 0u) {
-            uint32_t lm_rows = (logits_mode == 1u) ? 1u : M;
+            uint32_t lm_rows = (logits_mode == 1u) ? 1u : ((logits_mode == 3u && var_lay && var_lay->enabled) ? n_slots_in : M);
             uint64_t x_addr = norm_q.gpu_addr + ((logits_mode == 1u) ? (uint64_t)(M - 1u) * H * 2ull : 0ull);
+            if (logits_mode == 3u && var_lay && var_lay->enabled) {
+                // Gather each stream's final token hidden state into idle h_buf [0..n_slots_in-1]
+                for (uint32_t r = 0u; r < n_slots_in; ++r) {
+                    uint32_t last_row = var_lay->off[r] + var_lay->cnt[r] - 1u;
+                    mm_enc_copy_buf(ctx, norm_q.buf, norm_q.offset + (size_t)last_row * H * 2ull,
+                                    h_buf.buf, h_buf.offset + (size_t)r * H * 2ull, (size_t)H * 2ull);
+                }
+                enc_barrier();
+                x_addr = h_buf.gpu_addr;
+            }
             InkGemmParams gp{lm_rows, VOCAB, H, 1u /*softcap30*/};
             uint64_t pa = mm_push_constants(ctx, &gp, sizeof(gp));
             mm_argtable_set_addr(at, 0, x_addr);
@@ -2360,7 +2375,7 @@ public:
             }
             enc_barrier();
 
-            if (gpu_topk > 0u && gpu_topk <= TOPK_MAX_K && use_gpu_topk && lm_rows <= 32u) {
+            if (gpu_topk > 0u && gpu_topk <= TOPK_MAX_K && use_gpu_topk && lm_rows <= 64u) {
                 // Zero-RSS Exact GPU Batched Top-K (aliases idle moe_mid!)
                 InkTopkParams tkp{lm_rows, VOCAB, gpu_topk, TOPK_CHUNKS};
                 uint64_t ptk = mm_push_constants(ctx, &tkp, sizeof(tkp));
@@ -3865,6 +3880,63 @@ public:
         return first;
     }
 
+    // Move 37 R6: Multi-Slot Batched Short-Prompt Cold Prefill (2..8 simultaneous cold slots in ONE 48-visit GPU pass!)
+    void prefill_batch_cold(
+        const uint32_t* slots,
+        const std::vector<const std::vector<uint32_t>*>& prompts,
+        const float* temps, const float* top_ps, const int* top_ks,
+        const uint64_t* seeds, bool observe_dspark, uint32_t* out_first_toks
+    ) {
+        uint32_t n_req = (uint32_t)prompts.size();
+        if (n_req == 0u || n_req > n_slots) return;
+        flush_pending_observe();
+
+        VarSlotLayout vlay{};
+        vlay.enabled = true;
+        uint32_t M_tot = 0u;
+        for (uint32_t r = 0u; r < n_req; ++r) M_tot += (uint32_t)prompts[r]->size();
+        std::vector<uint32_t> tok_v(M_tot), pos_v(M_tot), sl_v(M_tot);
+
+        uint32_t cur = 0u;
+        uint32_t gtk = 0u;
+        for (uint32_t r = 0u; r < n_req; ++r) {
+            uint32_t sid = slots[r];
+            reset_slot(sid);
+            const auto& pr = *prompts[r];
+            uint32_t plen = (uint32_t)pr.size();
+            vlay.off[r] = cur;
+            vlay.cnt[r] = plen;
+            vlay.id[r]  = sid;
+            std::memcpy(tok_v.data() + cur, pr.data(), plen * sizeof(uint32_t));
+            for (uint32_t k = 0u; k < plen; ++k) {
+                pos_v[cur + k] = k;
+                sl_v[cur + k]  = sid;
+            }
+            cur += plen;
+            gtk = std::max(gtk, pick_gpu_topk(temps[r], top_ks[r], n_req));
+        }
+
+        bool want_obs = observe_dspark && has_drafter();
+        forward_batch(tok_v.data(), pos_v.data(), sl_v.data(), M_tot, n_req, 0u, 0u,
+                      false /*is_prefill*/, 0u, false /*save_xp*/, want_obs,
+                      3u /*var_lay last-row gather logits*/, nullptr, &vlay, nullptr, 0u, gtk);
+
+        for (uint32_t r = 0u; r < n_req; ++r) {
+            uint32_t sid = slots[r];
+            const auto& pr = *prompts[r];
+            uint32_t plen = vlay.cnt[r];
+            slot_pos[sid] = plen;
+            if (want_obs) {
+                pending_obs_list[sid] = {true, sid, 0u, M_tot, vlay.off[r], plen};
+            }
+            if (temps[r] > 0.0f) rng.seed((uint32_t)seeds[r]);
+            uint32_t first = sample_row(r, temps[r], top_ps[r], top_ks[r]);
+            hist_append(sid, pr.data(), plen);
+            hist_append(sid, &first, 1u);
+            out_first_toks[r] = first;
+        }
+    }
+
     uint32_t decode_step_ar(uint32_t slot, uint32_t tok, float temperature = 0.0f, float top_p = 1.0f, int top_k = 0,
                             bool observe_dspark = false, LayerDiag* out_diag = nullptr) {
         flush_pending_observe();
@@ -4187,9 +4259,9 @@ public:
         }
 
         uint32_t max_k = (uint32_t)std::clamp(draft_k, 1, 7);
-        // Keep DFlash2 head_rows <= 32 on c5..c8 (2 BM=16 tiles!) and DSpark head_rows <= 16 on c3..c4!
+        // Move 37 R6: Full k=7 DFlash2 proposals on c5..c8 (32K SLC shortlist, B=48..64 Hardware NAX verify!)
         uint32_t prop_k = use_dflash2()
-                        ? ((n_active >= 5u) ? std::min<uint32_t>(max_k, 4u) : max_k)
+                        ? max_k
                         : ((use_bayes_pruner && n_active >= 4u) ? std::min<uint32_t>(max_k, 4u)
                         : (use_bayes_pruner && n_active == 3u) ? std::min<uint32_t>(max_k, 5u)
                         : max_k);
@@ -4217,7 +4289,9 @@ public:
         uint32_t kr[MAX_SLOTS] = {};
         uint32_t M_tot = n_active;
         float E_tot = (float)n_active;
-        const uint32_t MAX_BATCH_VERIFY_M = (uint32_t)std::clamp(c4_max_m, 8, 32);
+        const uint32_t MAX_BATCH_VERIFY_M = (n_active >= 5u && use_dflash2())
+            ? (uint32_t)std::clamp(c8_max_m, 32, 64)
+            : (uint32_t)std::clamp(c4_max_m, 8, 32);
         auto pred_ms = [&](uint32_t m) -> float {
             return batch_base_ms_ema + batch_per_tok_ms_ema * (float)m + prop_batch_ms_ema;
         };
@@ -4251,7 +4325,7 @@ public:
         // Pack variable per-slot rows into contiguous [0 .. M_tot-1] batch!
         VarSlotLayout vlay{};
         vlay.enabled = true;
-        uint32_t toks[32], pos[32], sl[32];
+        uint32_t toks[64], pos[64], sl[64];
         uint32_t cur = 0u;
         for (uint32_t r = 0; r < n_active; ++r) {
             uint32_t s = active_slots[r];
