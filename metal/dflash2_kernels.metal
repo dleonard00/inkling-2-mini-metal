@@ -121,7 +121,7 @@ struct Df2QkvParams {
     uint base_pos;
     uint ring;
     uint mode; // 0: ctx kv_raw[rows, 2048] -> ctx_k/v[8, ring, 128]; 1: blk qkv_raw[rows, 6144] -> q/kb/vb
-    uint slot_base_pos[4];
+    uint slot_base_pos[8];
 };
 
 // Qwen3 per-head RMSNorm + rotate-half RoPE (theta=10000.0) for DFlash2 context KV & block QKV!
@@ -209,9 +209,9 @@ struct Df2AttnParams {
     uint ring;
     uint window;
     uint _pad;
-    uint slot_committed[4];
-    uint slot_anchor[4];
-    uint slot_phys[4];
+    uint slot_committed[8];
+    uint slot_anchor[8];
+    uint slot_phys[8];
 };
 
 // Block-Shared 8x-Less-KV SWA-2048 Bidirectional-Block Attention for DFlash2!

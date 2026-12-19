@@ -127,9 +127,20 @@ PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
 ensure_built() {
-  if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
-    echo "Building libinkling2_mini_metal.dylib..."
-    make -j8 build/libinkling2_mini_metal.dylib
+  if [[ ! -f "$DIR/build/inkling2_mini.metallib" ]]; then
+    echo "Building inkling2_mini.metallib..."
+    make -j8 metallib
+  fi
+  if [[ "${INKLING_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+    if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
+      echo "Building libinkling2_mini_metal.dylib..."
+      make -j8 dylib
+    fi
+  else
+    if [[ ! -f "$DIR/build/inkling2-mini-http" ]]; then
+      echo "Building inkling2-mini-http..."
+      make -j8 http
+    fi
   fi
 }
 
@@ -141,20 +152,34 @@ cmd_start() {
     return 0
   fi
   ensure_built
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --model-id "$MODEL_ID" \
-    --draft-k "$DRAFT_K" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "${INKLING_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --draft-k "$DRAFT_K" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$DIR/build/inkling2-mini-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --draft-k "$DRAFT_K" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
     if url_ready; then
       echo "inkling-2-mini-metal ready at ${URL}"
       return 0
     fi
-    sleep 0.25
+    sleep 0.15
   done
   echo "ERROR: inkling-2-mini-metal did not become ready on ${URL}" >&2
   tail -n 30 "$LOG_FILE" >&2 || true
@@ -163,12 +188,25 @@ cmd_start() {
 
 cmd_run() {
   ensure_built
-  exec "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --model-id "$MODEL_ID" \
-    --draft-k "$DRAFT_K" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  if [[ "${INKLING_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+    exec "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --draft-k "$DRAFT_K" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  else
+    exec "$DIR/build/inkling2-mini-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      --metallib "$DIR/build/inkling2_mini.metallib" \
+      --draft-k "$DRAFT_K" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  fi
 }
 
 cmd_stop() {
@@ -181,12 +219,13 @@ cmd_stop() {
     kill "$lp" 2>/dev/null || true
   done
   for _ in $(seq 1 20); do
-    lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 || return 0
-    sleep 0.25
+    lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 || break
+    sleep 0.2
   done
   for lp in $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
     kill -9 "$lp" 2>/dev/null || true
   done
+  pkill -f "$DIR/tokenizer_helper.py" 2>/dev/null || true
 }
 
 case "$CMD" in
