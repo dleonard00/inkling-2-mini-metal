@@ -34,8 +34,15 @@ def main():
             # Split after second-to-last <|end_message|> (exact system/history boundary; special token prevents BPE merges!)
             last_b = rendered.rfind(TURN_BOUNDARY)
             prev_b = rendered.rfind(TURN_BOUNDARY, 0, last_b) if last_b > 0 else -1
+            sp = -1
             if prev_b > 0:
                 sp = prev_b + TURN_BOUNDARY_LEN
+            elif last_b > 512:
+                # Single-turn long prompt: split right after last '\n' before final question
+                nl = rendered.rfind("\n", 0, last_b)
+                if nl > 256 and nl + 1 < last_b and rendered[nl + 1].isalnum():
+                    sp = nl + 1
+            if sp > 0:
                 prefix_str = rendered[:sp]
                 p_ids = pref_cache.get(prefix_str)
                 if p_ids is not None:
@@ -43,10 +50,20 @@ def main():
                     ids = p_ids + tok.encode(rendered[sp:], add_special_tokens=False)
                 else:
                     p_ids = tok.encode(prefix_str, add_special_tokens=False)
-                    pref_cache[prefix_str] = p_ids
-                    if len(pref_cache) > MAX_CACHE:
-                        pref_cache.popitem(last=False)
-                    ids = p_ids + tok.encode(rendered[sp:], add_special_tokens=False)
+                    t_ids = tok.encode(rendered[sp:], add_special_tokens=False)
+                    if prev_b > 0:
+                        pref_cache[prefix_str] = p_ids
+                        if len(pref_cache) > MAX_CACHE:
+                            pref_cache.popitem(last=False)
+                        ids = p_ids + t_ids
+                    else:
+                        # Verify 100% bit-exact BPE additivity on single-turn newline split before caching!
+                        full_ids = tok.encode(rendered, add_special_tokens=False)
+                        if p_ids + t_ids == full_ids:
+                            pref_cache[prefix_str] = p_ids
+                            if len(pref_cache) > MAX_CACHE:
+                                pref_cache.popitem(last=False)
+                        ids = full_ids
         if ids is None:
             ids = tok.encode(rendered, add_special_tokens=False)
         full_cache[rendered] = ids

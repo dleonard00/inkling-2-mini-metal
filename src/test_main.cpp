@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
         }
         eng.stats.reset();
         auto td0 = std::chrono::steady_clock::now();
-        uint32_t em[4][8] = {}, cnt[4] = {};
+        uint32_t em[ink2::Inkling2Engine::MAX_SLOTS][8] = {}, cnt[ink2::Inkling2Engine::MAX_SLOTS] = {};
         while (true) {
             uint32_t act_s[4], act_t[4], n_act = 0;
             float act_tm[4], act_tp[4]; int act_tk[4];

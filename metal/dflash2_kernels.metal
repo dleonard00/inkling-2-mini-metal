@@ -121,7 +121,7 @@ struct Df2QkvParams {
     uint base_pos;
     uint ring;
     uint mode; // 0: ctx kv_raw[rows, 2048] -> ctx_k/v[8, ring, 128]; 1: blk qkv_raw[rows, 6144] -> q/kb/vb
-    uint slot_base_pos[8];
+    uint slot_base_pos[16];
 };
 
 // Qwen3 per-head RMSNorm + rotate-half RoPE (theta=10000.0) for DFlash2 context KV & block QKV!
@@ -209,9 +209,9 @@ struct Df2AttnParams {
     uint ring;
     uint window;
     uint _pad;
-    uint slot_committed[8];
-    uint slot_anchor[8];
-    uint slot_phys[8];
+    uint slot_committed[16];
+    uint slot_anchor[16];
+    uint slot_phys[16];
 };
 
 // Block-Shared 8x-Less-KV SWA-2048 Bidirectional-Block Attention for DFlash2!
@@ -624,6 +624,72 @@ kernel void df2_edges_nvfp4(
     float ex = (lane < DF2_TOPK && isfinite(my_score)) ? metal::precise::exp(my_score - peak) : 0.0f;
     float mass = simd_sum(ex);
     if (lane < DF2_TOPK) dst[lane] = (mass > 0.0f) ? (ex / mass) : 0.0f;
+}
+
+
+// Move 37 R7: Batched Single-Pass Multi-Slot DFlash2 Observe (7x-14x faster c4/c8/c16 observe!)
+// Grid: (count, 1, 1), TG: (256, 1, 1)
+kernel void df2_pack_taps_batch(
+    device const bfloat* taps     [[buffer(0)]],
+    device const uint* src_rows   [[buffer(1)]],
+    device bfloat* out            [[buffer(2)]],
+    constant Df2PackTapsParams& p [[buffer(3)]],
+    uint row                      [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]
+) {
+    if (row >= p.count) return;
+    uint src_r = src_rows[row];
+    device bfloat* dst = out + (uint64_t)row * (4ull * DF2_H);
+    for (uint ti = 0u; ti < 4u; ++ti) {
+        device const bfloat* src = taps + ((uint64_t)ti * p.stride_m + src_r) * DF2_H;
+        for (uint k = 0u; k < 9u; ++k) {
+            uint d = tid + k * 256u;
+            dst[ti * DF2_H + d] = src[d];
+        }
+    }
+}
+
+// Grid: (rows * 8, 1, 1), TG: (128, 1, 1)
+kernel void df2_qkv_rope_obs_batch(
+    device const bfloat* raw      [[buffer(0)]],
+    device const bfloat* k_norm   [[buffer(1)]],
+    device const uint* row_pos    [[buffer(2)]],
+    device const uint* row_slot   [[buffer(3)]],
+    device bfloat* k_ctx          [[buffer(4)]], // [MAX_SLOTS, 8, ring, 128]
+    device bfloat* v_ctx          [[buffer(5)]], // [MAX_SLOTS, 8, ring, 128]
+    constant Df2QkvParams& p      [[buffer(6)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid >> 3;
+    uint kh  = tgid & 7u;
+    if (row >= p.rows) return;
+    uint pos = row_pos[row];
+    uint ps  = row_slot[row];
+    uint slot_p = pos % p.ring;
+    device const bfloat* ks = raw + (uint64_t)row * 2048ull + kh * 128u;
+    device const bfloat* vs = ks + 1024u;
+
+    threadgroup float red[4];
+    threadgroup float nrm[128];
+    float kv = (float)ks[tid];
+    float s = simd_sum(kv * kv);
+    if (lane == 0u) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = metal::precise::rsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + DF2_EPS);
+    nrm[tid] = (float)(bfloat)((float)k_norm[tid] * (float)(bfloat)(kv * inv));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint i = tid & 63u;
+    float angle = (float)pos * (1.0f / metal::precise::pow(DF2_THETA, (float)(2u * i) / 128.0f));
+    float cs = (float)(bfloat)metal::precise::cos(angle);
+    float sn = (float)(bfloat)metal::precise::sin(angle);
+    float rot = (tid < 64u) ? -nrm[tid + 64u] : nrm[tid - 64u];
+    uint64_t dst = (((uint64_t)ps * DF2_HKV + kh) * p.ring + slot_p) * 128ull + tid;
+    k_ctx[dst] = (bfloat)((float)(bfloat)(nrm[tid] * cs) + (float)(bfloat)(rot * sn));
+    v_ctx[dst] = vs[tid];
 }
 
 #endif

@@ -351,7 +351,7 @@ struct InklingTokenState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    uint32_t toks[8] = {};
+    uint32_t toks[32] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -415,6 +415,21 @@ public:
 
     std::map<uint32_t, ActiveSlot> active;
     std::vector<uint32_t> prefix_tokens;
+    int pending_ckpt_slot = -1;
+    uint32_t pending_ckpt_len = 0u;
+    std::vector<uint32_t> pending_ckpt_toks;
+
+    void flush_pending_ckpt() {
+        if (pending_ckpt_slot >= 0 && pending_ckpt_len > 0u) {
+            if (active.find(prefix_slot) == active.end()) {
+                eng->commit_prefix_checkpoint((uint32_t)pending_ckpt_slot, prefix_slot, pending_ckpt_len);
+                prefix_tokens = std::move(pending_ckpt_toks);
+            }
+            pending_ckpt_slot = -1;
+            pending_ckpt_len = 0u;
+            pending_ckpt_toks.clear();
+        }
+    }
     std::thread worker_thread;
 
     std::atomic<uint32_t> inflight_tok{0};
@@ -584,7 +599,7 @@ public:
             uint32_t bat_toks = 0u;
             for (auto& req : to_admit) {
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
-                if (plen > 0u && plen <= 256u && bat_toks + plen <= 2048u && !has_prefix_hit(req->prompt_ids)) {
+                if (plen > 0u && plen <= 256u && bat_toks + plen <= 4096u && !has_prefix_hit(req->prompt_ids)) {
                     bat_reqs.push_back(std::move(req));
                     bat_toks += plen;
                 } else {
@@ -636,6 +651,7 @@ public:
                     taken++;
                 }
                 if (taken >= 2u) {
+                    flush_pending_ckpt();
                     prompts.resize(taken);
                     eng->prefill_batch_cold(sids, prompts, temps, top_ps, top_ks, seeds, enable_dspark, first_toks);
                     for (uint32_t i = 0u; i < taken; ++i) {
@@ -657,6 +673,7 @@ public:
                     pending.push_front(req);
                     break;
                 }
+                flush_pending_ckpt();
                 uint32_t sid = (uint32_t)free_slot;
                 if (sid == prefix_slot) {
                     prefix_tokens.clear();
@@ -703,12 +720,21 @@ public:
                 sl.last_tok = first_tok;
                 sl.dspark_ready = enable_dspark;
 
-                // Emit first token to HTTP SSE stream IMMEDIATELY BEFORE deferred GPU prefix snapshot!
+                // Emit first token to HTTP SSE stream IMMEDIATELY!
                 bool done_now = handle_tokens(sl, &first_tok, 1);
 
+                // Move 37 R7: Defer commit_prefix_checkpoint until AFTER first visible token streams (cycle 1)!
+                // TOK_MODEL (200001) + TOK_CONTENT_THINK (200008) emit 0 SSE bytes, so committing after cycle 1
+                // removes ~80-120ms from 4K/16K Cold TTFT while staying 100% collision-free (SWA_RING=9216, DF2_RING=2176)!
                 if (save_len > 0u) {
-                    eng->commit_prefix_checkpoint(sid, prefix_slot, save_len);
-                    prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
+                    if (done_now) {
+                        eng->commit_prefix_checkpoint(sid, prefix_slot, save_len);
+                        prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
+                    } else {
+                        pending_ckpt_slot = (int)sid;
+                        pending_ckpt_len  = save_len;
+                        pending_ckpt_toks.assign(pids.begin(), pids.begin() + save_len);
+                    }
                 }
                 sync_stats();
                 if (!done_now) {
@@ -750,7 +776,11 @@ public:
                         sid, sl.last_tok, sl.req->temperature, sl.req->top_p, sl.req->top_k
                     );
                     sync_stats();
-                    if (em.empty() || handle_tokens(sl, em.data(), (int)em.size())) {
+                    bool fin_now = (em.empty() || handle_tokens(sl, em.data(), (int)em.size()));
+                    if (pending_ckpt_slot == (int)sid && (sl.gen_tokens >= 3u || fin_now)) {
+                        flush_pending_ckpt();
+                    }
+                    if (fin_now) {
                         active.erase(sid);
                     }
                 } else {
@@ -758,7 +788,11 @@ public:
                         sid, sl.last_tok, sl.req->temperature, sl.req->top_p, sl.req->top_k, false
                     );
                     sync_stats();
-                    if (handle_tokens(sl, &nt, 1)) {
+                    bool fin_now = handle_tokens(sl, &nt, 1);
+                    if (pending_ckpt_slot == (int)sid && (sl.gen_tokens >= 3u || fin_now)) {
+                        flush_pending_ckpt();
+                    }
+                    if (fin_now) {
                         active.erase(sid);
                     }
                 }
