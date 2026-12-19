@@ -699,6 +699,13 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    static dispatch_once_t once;
+    static id<NSObject> s_latency_activity = nil;
+    dispatch_once(&once, ^{
+        NSActivityOptions opts = NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled;
+        s_latency_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                                            reason:@"Inkling-2-Mini Metal 4.1 Low-Latency Inference"];
+    });
 }
 
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
