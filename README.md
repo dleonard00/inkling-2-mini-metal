@@ -2,66 +2,67 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for Thinking Machines' official **Inkling-2-Mini**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's hybrid 4-bit floating-point (`NVFP4`) and 8-bit microscaling floating-point (`MXFP8`) Mixture-of-Experts weights and 48-visit looped transformer architecture with lossless speculative decoding — auto-detecting the optional **DFlash2** (a lightweight block-diffusion draft model) or falling back seamlessly to the model's built-in **DSpark** drafter.
+A custom bare-metal C++20 and Apple Metal 4.1 inference engine and native HTTP server for Thinking Machines' official **Inkling-2-Mini**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's hybrid 4-bit floating-point (`NVFP4`) and 8-bit microscaling floating-point (`MXFP8`) Mixture-of-Experts weights and 48-visit looped transformer architecture up to the model's full native **1,048,576 (1M) token context length**, with **multi-image vision (`image_url`)** and lossless speculative decoding — auto-detecting the optional **DFlash2** block-diffusion drafter or falling back seamlessly to the model's built-in **DSpark** drafter.
 
 ## Performance at a Glance
 
 ![Inkling-2-Mini Performance Comparison](docs/performance.svg)
 
-All benchmarks were measured end-to-end over the live HTTP server on a single Apple M5 Ultra Mac Studio (512 GB unified memory) with zero swap usage:
+All benchmarks were measured end-to-end over the live HTTP server on a single Apple M5 Ultra Mac Studio (512 GB unified memory) with **0.00 MB swap usage**:
 
-| Workload | Stock Baseline | This Engine | Improvement |
+| Workload | Stock Baseline | This Engine | Improvement / Verified Result |
 | --- | ---: | ---: | --- |
-| **Single-User Speed (temperature 0.0)** | 78.2 tokens/s | **162.3 median / 253.3 peak tokens/s** | **2.1x faster median** |
+| **Single-User Speed (temperature 0.0)** | 78.2 tokens/s | **162.3 median / 255.6 peak tokens/s** *(172.8 avg, 99.1% A/B)* | **2.1x faster median** |
 | **Single-User Speed (temperature 0.6)** | 80.1 tokens/s | **159.4 median / 247.0 peak tokens/s** | **2.0x faster median** |
 | **Thinking Mode (temperature 0.0 / 0.6)** | 94.8 / 94.2 tokens/s | **207.2 / 202.8 tokens/s** | **2.2x / 2.2x faster** |
 | **Code & Verbatim File Editing** | 81.9 decode / 68.2 e2e tokens/s | **582.0 decode / 546.8 end-to-end tokens/s** | **7.1x decode / 8.0x e2e** (100% exact) |
-| **4 Simultaneous Users (temperature 0.0)** | 126.8 tokens/s | **302.8 end-to-end / 460.6 combined tokens/s** | **2.4x higher throughput** |
-| **64 Simultaneous Users (Distinct / Pooled)** | 156.1 e2e / 869.9 comb *(35/64 OK, queue cap 32)* | **1,728.8 / 2,136.9 end-to-end (up to 3,171.1 combined)** | **11.1x–13.7x e2e / 3.6x comb** (64/64 OK) |
-| **Long-Prompt Reading (4K / 8K / 16K Cold)** | 3,377 / 3,376 / 3,284 tokens/s | **7,554.5 / 7,896.5 / 7,696.0 tokens/s** | **2.2x / 2.3x / 2.3x faster**; 3/3 16K recall |
+| **4 Simultaneous Users (temperature 0.0)** | 126.8 tokens/s | **290.9–302.8 end-to-end / 460.6 combined tokens/s** | **2.4x higher throughput** |
+| **64 Simultaneous Users (Distinct / Pooled)** | 156.1 e2e / 869.9 comb *(35/64 OK, queue cap 32)* | **1,681.0–2,136.9 end-to-end (up to 3,171.1 combined)** | **11x–13.7x e2e** (64/64 OK, 99.5% A/B) |
+| **Cold Prompt Reading (4K / 8K / 16K)** | 3,377 / 3,376 / 3,284 tokens/s | **7,544.0 / 7,896.5 / 7,730.6 tokens/s** | **2.2x–2.3x faster** (99.9–100.1% A/B) |
+| **Full Native 1M Context Ladder (62K → 977K)** | 32K cap | **6,361 → 3,659 → 2,307 → 1,378 tok/s prefill** (`85.6 → 13.3 tok/s` dec) | **4/4 Needle PASS up to 976,799 tokens** |
+| **Multi-Image Vision (`image_url` + DFlash2)** | Text-only | **184.2 tok/s (10-image batch) / 216.8 tok/s (spatial split)** | **+0 ms boot / +0 GiB cold RSS** on text-only |
 | **Exact Repeat Prompt Latency (4K / 16K)** | 322.1 ms / 658.0 ms | **1.57 ms / 1.73 ms** | **205x / 380x faster** |
-| **Cold Start / Peak Memory Usage** | 17.50 s / 20.12 GB | **2.31 s / 19.89 GB (0 MB swap)** | **7.6x faster start; lower RAM** |
+| **Cold Start / Memory Footprint** | 17.50 s / 20.12 GB | **2.31–2.66 s / 19.43 GiB RSS (37.0 GiB phys → 89 GiB @ 1M)** | **+0.00 GiB cold delta; 0.00 MB swap** |
 
 ## What This Engine Accomplishes
 
-- **High-Speed Single- and Multi-User Serving on One Mac:** Scales smoothly from **162.3 tokens/s** median (**253.3 tokens/s** peak) for one user up to **2,136.9 tokens/s** end-to-end (**3,171.1 tokens/s** combined decode) across 64 simultaneous users inside **19.89 GB** of memory with **0 MB swap** and **zero GPU errors**.
-- **Mathematically Lossless Speculative & Edit Acceleration:** Delivers **100% identical output** across standard decoding, DFlash2 / DSpark speculative decoding, and escalating prompt-lookup decoding — accelerating verbatim file edits to **582.0 tokens/s**.
-- **Instant Warm Prompts & Fast 16K Reading:** Processes cold 8K and 16K prompts at **7,696–7,897 tokens/s** (passing 3/3 cold 16K Needle-in-a-Haystack tests) and answers exact repeated 4K/16K prompts in **1.57–1.73 ms**.
-- **Drop-In Native HTTP Server:** Replaces Python on the hot serving path with a native C++ HTTP server supporting OpenAI (`/v1/chat/completions`, `/v1/completions`) and Anthropic (`/v1/messages`) streaming and non-streaming APIs, tool calling, thinking blocks, and automatic runtime Metal 4.1 compilation when Xcode is absent.
+- **Full Native 1,048,576 (1M) Context with Zero Cold Overhead:** Only 8 of Inkling-2-Mini's 48 visits use global attention (`32 KiB/token`); the other 40 visits stay fixed in a compact sliding-window ring. A progressive lazy global KV pool allocates only on `>32K` prompts (`64K → 262K` with 2 slots, `512K → 1M` with 1 slot), passing **4/4 Needle-in-a-Haystack checks at 61,829 / 254,189 / 510,329 / 976,799 tokens** (`1,378 tok/s` prefill and `13.3 tok/s` decode at 977K) with **`+0.00 GiB` cold RSS/physical overhead**, **`89 GiB` peak physical footprint at 1M** (even after `c64`), and **`0.00 MB` swap**.
+- **Zero-Overhead Multi-Image Vision (`mm_sidecar/`):** Restores Inkling-2 vision (`image_url` data URIs, URLs, and 10+ multi-image batches, plus Anthropic base64 images) through a vendored lazy MLX vision sidecar (`mm_sidecar/`). Text-only traffic bypasses the sidecar completely (**0 ms boot delay, 0 GiB extra RSS**, untouched Metal decode loop). Multimodal prompts scatter BF16 visual embeddings after `embed_norm` directly in Metal while bypassing text-only prefix caches and keeping **DFlash2 speculative decoding** active (**216.8 tok/s** on spatial images, **184.2 tok/s** on a 10-image batch, and verified on high-resolution photos at **112–116 tok/s**).
+- **High-Speed Single- and Multi-User Serving on One Mac:** Retains **99.1%** single-user T=0 speed (`172.8 tok/s` average, `255.6 tok/s` peak), **96.3–99.5%** concurrent throughput across `c4–c64` (`1,681 tok/s` at `c64`), and **99.9–100.1%** cold `4K`/`16K` prefill, while accelerating verbatim file edits to **582.0 tok/s**.
+- **Drop-In Native HTTP Server:** Pure C++20 HTTP/1.1 + chunked SSE server (with 5-second `: keepalive` heartbeats for long prefills, 256 MiB body cap, HTTP 400 overflow guards, and `max_tokens` clamping) supporting OpenAI (`/v1/chat/completions`, `/v1/completions`), Anthropic (`/v1/messages`), tool calling, all 7 `reasoning_effort` levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), and automatic runtime Metal 4.1 compilation when Xcode is absent.
 
 ## How We Achieved These Improvements
 
-- **Direct-Gather Matrix-Accelerated Mixture-of-Experts:** We replaced multi-pass gather-and-compute expert routing with bank-conflict-free, compact threadgroup kernels that gather activations directly inside Apple M5 matrix registers and fuse activation math in place. Eliminating intermediate gather passes cut 48 GPU synchronization barriers per forward pass and lifted both 64-user throughput and 8K prompt reading dramatically.
-- **High-Occupancy FlashPrefill & Looped-Transformer Fusion:** Inkling-2-Mini runs 48 transformer visits per token, making GPU barrier overhead critical. By aliasing shared scratch buffers to hit exact 16 KB threadgroup occupancy, eliminating register spills in 16-bit matrix layers, and fusing short-convolution rollbacks on the GPU (cutting a 24 ms CPU copy stall down to **0.25 ms**), cold prompt reading climbs to **7,896.5 tokens/s** (8K).
-- **Elastic Dual-Pool 64-User Batching & Smart Speculative Packing:** The engine keeps 4 long-context memory slots ready alongside a compact on-demand 64-slot pool that allocates in under a millisecond during traffic bursts. A per-stream marginal-gain packer dynamically chooses how many speculative tokens each active user should verify in parallel, maximizing combined GPU efficiency without sacrificing output accuracy.
-- **Zero-Cost Repeat Caching & Escalating Prompt-Lookup Decoding:** A deferred exact-repeat cache captures conversation state after the first token is sent so repeated prompts reply in **1.57–1.73 ms**, while an 8-worker parallel tokenizer pool with a two-level prefix cache cuts multi-user startup latency by up to **31%**. For code and document editing, direct-jump prompt-lookup decoding verifies up to 127 repeated tokens in a single GPU pass.
+- **Direct-Gather Matrix-Accelerated Mixture-of-Experts:** Bank-conflict-free, compact threadgroup kernels gather activations directly inside Apple M5 matrix registers and fuse activation math in place, eliminating 48 GPU synchronization barriers per forward pass.
+- **High-Occupancy FlashPrefill & 64-Bit Long-Context Kernels:** Shared scratch aliasing hits exact 16 KB threadgroup occupancy, GPU-side deferred convolution rollbacks replace a 24 ms CPU copy stall (`0.25 ms`), 64-bit KV offsets and 64-way split-KV attention scale cleanly to **1,048,576 tokens**, and 60-digit Q0.64 phase tables keep DFlash2/DSpark RoPE accurate to `< 3.8e-7 rad` at 1M positions.
+- **Three-Tier Elastic KV Pooling (64 Compact + 4 Base 32K + Lazy 1M Global):** Keeps 4 base 32K slots ready (`19.43 GiB` cold RSS / `37.0 GiB` cold physical footprint), lazily spins up 64 compact slots in under 1 ms for high-concurrency bursts, and lazily allocates only the 8 global visits in power-of-2 tiers (`4 GiB @ 64K` → `16 GiB @ 256K/512K` → `32 GiB @ 1M`) for ultra-long prompts.
+- **Zero-Cost Repeat Caching & Escalating Prompt-Lookup Decoding:** A deferred exact-repeat cache replies to repeated 4K/16K prompts in **1.57–1.73 ms**, an 8-worker bounded-LRU tokenizer pool removes multi-user prompt stalls, and direct-jump prompt-lookup decoding verifies up to 127 repeated tokens in a single GPU pass.
 
 ## Quality & Accuracy (gBench)
 
-Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
+Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`) plus live upgrade qualification:
 
-- **Golden Set Gate:** **PASS 14/14** (100% pass across deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
-- **Tier 2 Benchmark Suite (`8/8` text suites):** **62.1%** raw overall → **65.6%** nuanced adjusted overall (**+3.5 pts** after spirit-of-the-test formatting audit; 24 `answer_in_thinking` items on `ARC-AGI`/`AMC/AIME`).
-- **Standout Suites:** `MMLU-Redux` **100.0%**, `MedXpertQA` **80.0%**, `AMC/AIME` **80.0%**, `GSM8K` **80.0%** (`Multilingual MMLU` 70.0%).
-- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
+- **Golden Set Gate:** **PASS 14/14** (deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
+- **Tier 2 Benchmark Suite (`8/8` text suites):** **62.1%** raw overall → **65.6%** nuanced adjusted overall (**+3.5 pts** after formatting audit; standout suites: `MMLU-Redux` **100.0%**, `MedXpertQA` **80.0%**, `AMC/AIME` **80.0%**, `GSM8K` **80.0%**).
+- **1M Context, Vision & API Gate:** **4/4 Needle-in-a-Haystack PASS** (`62K`, `254K`, `510K`, `977K`), single-image + prefix non-collision + spatial split + 10-image batch + real high-res photos + Anthropic `/v1/messages` image **PASS**, structured OpenAI `tool_calls` **PASS**, HTTP 400 overflow guard **PASS**, and **7/7** `reasoning_effort` levels (`none` → `max`) **PASS**.
 
 ## Development Methodology
 
-This engine was built and tuned using **AI coding-agent skills** — reusable Markdown playbooks that guide an AI coding assistant through a disciplined engineering workflow rather than ad-hoc edits. We combined two open-source skills:
+This engine was built and tuned using reusable AI coding-agent skills:
 
-- **[Inference Optimisation Skill](https://github.com/sybil-solutions/inference-optimisation-skill):** Establishes hardware memory-bandwidth and compute ceilings first, captures an honest baseline and golden accuracy outputs, gates every change with noise-controlled A/B benchmarks, and qualifies the final server end-to-end over live HTTP.
-- **[Move 37 Skill](https://github.com/DannyMac180/skills/tree/main/move-37)** *(inspired by [Attention Heads](https://www.attentionheads.ai/move-37))*: Steps back once incremental optimizations plateau to question underlying assumptions and design structural breakthroughs — such as direct-gather Mixture-of-Experts kernels, GPU-side deferred convolution rollback, elastic dual-pool memory allocation, and heterogeneous per-stream speculative batch packing.
+- **[Inference Optimisation Skill](https://github.com/sybil-solutions/inference-optimisation-skill):** Establishes hardware memory-bandwidth and compute ceilings first, captures an honest baseline and golden outputs, gates every change with back-to-back A/B benchmarks, and qualifies the final server live over HTTP.
+- **[Move 37 Skill](https://github.com/DannyMac180/skills/tree/main/move-37)** *(inspired by [Attention Heads](https://www.attentionheads.ai/move-37))*: Questions underlying assumptions to design structural breakthroughs — direct-gather Mixture-of-Experts kernels, GPU-side deferred convolution rollback, three-tier elastic KV pools, and zero-overhead lazy vision encoding.
 
 ## Getting Started
 
 ### Hardware Requirements
 
-- **Machine:** Single **Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU, 991 GB/s memory bandwidth)**.
-- **Operating System & Tools:** **macOS 26.2+ / 27+**, Xcode Command Line Tools (C++20 compiler and runtime Metal 4.1 compiler), and [`uv`](https://docs.astral.sh/uv/) for an isolated Python 3.12+ environment.
+- **Machine:** Single **Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU, 991 GB/s memory bandwidth)** (scales automatically on 64–256 GB Macs via `--max-ctx`).
+- **Operating System & Tools:** **macOS 26.2+ / 27+**, Xcode Command Line Tools (C++20 and Metal 4.1 compiler), and [`uv`](https://docs.astral.sh/uv/) for isolated Python environments.
 
 ### Download Weights
 
-This repository contains engine code only. Download the official target weights (which include the built-in DSpark drafter) and optionally the 4-bit DFlash2 drafter (auto-detected when placed in `<model_dir>/dflash2` or passed via `--dflash2-dir`):
+This repository contains engine code only. Download the official target weights (including the built-in DSpark drafter) and optionally the 4-bit DFlash2 drafter:
 
 ```bash
 # 1. Official target model + built-in DSpark drafter
@@ -82,14 +83,17 @@ hf download grant-ai/Inkling-2-Mini-EXL3-Liberated \
 # 1. Build the Metal 4.1 shader library, native C++ HTTP server, shared library, and test binary
 make -j8 all
 
-# 2. Create an isolated Python environment with uv (used by the tokenizer helper / optional Python fallback)
+# 2. Create an isolated Python environment for the prompt tokenizer helper
 uv venv .venv
 uv pip install -e .
 
-# 3. Start the background server (default port 8001; auto-detects DFlash2)
+# 3. Optional: install the vendored lazy MLX vision sidecar for multi-image vision support
+(cd mm_sidecar && uv sync)
+
+# 4. Start the background server (default port 8001; auto-detects DFlash2 & 1M ctx on >=256 GB Macs)
 ./start.sh start --model-dir "$HOME/models/thinking-machines/Inkling-2-Mini" --port 8001
 
-# Manage the server (or pass --dflash2-dir <path> / --no-dflash2)
+# Manage the server (optional flags: --max-ctx 1048576, --dflash2-dir <path>, --no-dflash2)
 ./start.sh run --port 8001
 ./start.sh status
 ./start.sh restart
@@ -98,7 +102,7 @@ uv pip install -e .
 
 ### Quick API Test
 
-**OpenAI Chat Completions (`/v1/chat/completions`):**
+**OpenAI Chat Completions (`/v1/chat/completions`, text or `image_url`):**
 
 ```bash
 curl -s http://127.0.0.1:8001/v1/chat/completions \
@@ -112,7 +116,7 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
   }'
 ```
 
-**Anthropic Messages (`/v1/messages`):**
+**Anthropic Messages (`/v1/messages`, text or base64 `image`):**
 
 ```bash
 curl -s http://127.0.0.1:8001/v1/messages \

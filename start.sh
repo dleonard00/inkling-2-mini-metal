@@ -18,6 +18,7 @@ else
   MODEL_DIR="$HOME/models/thinking-machines/Inkling-2-Mini"
 fi
 DRAFT_K="${DRAFT_K:-${INKLING_MINI_DRAFT_K:-7}}"
+MAX_CTX="${MAX_CTX:-${INK_MAX_CTX:-${INKLING_MINI_MAX_CTX:-}}}"
 PEER_HOST="${PEER_HOST:-}"
 PEER_DIR="${PEER_DIR:-$DIR}"
 PEER_URL="${PEER_URL:-}"
@@ -50,6 +51,7 @@ Options:
   --model-dir PATH        Target model weights directory (default: $MODEL_DIR)
   --model-id NAME         Served OpenAI/Anthropic model ID (default: $MODEL_ID)
   --draft-k K             DSpark draft horizon K (default: $DRAFT_K)
+  --max-ctx N             Max served context length (default: auto 1048576 on >=256GiB Macs)
   --no-dspark             Disable speculative decoding (pure AR)
   --dflash2-dir PATH      Explicit DFlash2 drafter directory (auto-detected if omitted)
   --no-dflash2            Force embedded DSpark instead of external DFlash2
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --draft-k) DRAFT_K="$2"; shift 2 ;;
+    --max-ctx|--context-length) MAX_CTX="$2"; shift 2 ;;
     --no-dspark|--no-dflash2|--bf16-head|--no-bayes-pruner|--q4-markov)
       EXTRA_ARGS+=("$1"); shift ;;
     --dflash2-dir)
@@ -91,6 +94,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$CMD" ]] || { usage >&2; exit 2; }
+
+if [[ -n "$MAX_CTX" ]]; then
+  EXTRA_ARGS+=("--max-ctx" "$MAX_CTX")
+fi
 
 if [[ -n "$PEER_HOST" ]]; then
   case "$CMD" in

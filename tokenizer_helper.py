@@ -22,10 +22,42 @@ def main():
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     full_cache: OrderedDict[str, list[int]] = OrderedDict()
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
-    MAX_FULL = 128
-    MAX_PREF = 32
+    MAX_FULL = 64
+    MAX_PREF = 16
+    MAX_CACHE_CHARS = 131072
+    MAX_CACHE_TOKENS = 262144
+    full_cached_toks = 0
+    pref_cached_toks = 0
+
+    def cache_put_full(key: str, val: list[int]) -> None:
+        nonlocal full_cached_toks
+        if len(key) > MAX_CACHE_CHARS or len(val) > MAX_CACHE_TOKENS // 2:
+            return
+        old = full_cache.pop(key, None)
+        if old is not None:
+            full_cached_toks -= len(old)
+        full_cache[key] = val
+        full_cached_toks += len(val)
+        while len(full_cache) > MAX_FULL or full_cached_toks > MAX_CACHE_TOKENS:
+            _, ev = full_cache.popitem(last=False)
+            full_cached_toks -= len(ev)
+
+    def cache_put_pref(key: str, val: list[int]) -> None:
+        nonlocal pref_cached_toks
+        if len(key) > MAX_CACHE_CHARS or len(val) > MAX_CACHE_TOKENS // 2:
+            return
+        old = pref_cache.pop(key, None)
+        if old is not None:
+            pref_cached_toks -= len(old)
+        pref_cache[key] = val
+        pref_cached_toks += len(val)
+        while len(pref_cache) > MAX_PREF or pref_cached_toks > MAX_CACHE_TOKENS:
+            _, ev = pref_cache.popitem(last=False)
+            pref_cached_toks -= len(ev)
 
     def encode_cached(rendered: str) -> list[int]:
+        if len(rendered) > MAX_CACHE_CHARS:
+            return tok.encode(rendered, add_special_tokens=False)
         hit = full_cache.get(rendered)
         if hit is not None:
             full_cache.move_to_end(rendered)
@@ -60,23 +92,17 @@ def main():
                     p_ids = tok.encode(prefix_str, add_special_tokens=False)
                     t_ids = tok.encode(rendered[sp:], add_special_tokens=False)
                     if exact_boundary:
-                        pref_cache[prefix_str] = p_ids
-                        if len(pref_cache) > MAX_PREF:
-                            pref_cache.popitem(last=False)
+                        cache_put_pref(prefix_str, p_ids)
                         ids = p_ids + t_ids
                     else:
                         # Verify 100% bit-exact BPE additivity on \n\n / \n split before caching!
                         full_ids = tok.encode(rendered, add_special_tokens=False)
                         if p_ids + t_ids == full_ids:
-                            pref_cache[prefix_str] = p_ids
-                            if len(pref_cache) > MAX_PREF:
-                                pref_cache.popitem(last=False)
+                            cache_put_pref(prefix_str, p_ids)
                         ids = full_ids
         if ids is None:
             ids = tok.encode(rendered, add_special_tokens=False)
-        full_cache[rendered] = ids
-        if len(full_cache) > MAX_FULL:
-            full_cache.popitem(last=False)
+        cache_put_full(rendered, ids)
         return ids
 
     sys.stdout.write("READY\n")

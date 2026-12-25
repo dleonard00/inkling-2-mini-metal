@@ -687,9 +687,9 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
         #endif
     }
     if (ctx->event.signaledValue >= ticket) return 0;
-    BOOL ok = [ctx->event waitUntilSignaledValue:ticket timeoutMS:60000];
+    BOOL ok = [ctx->event waitUntilSignaledValue:ticket timeoutMS:300000];
     if (!ok) {
-        fprintf(stderr, "[metal] FATAL: GPU wait timeout (60s) waiting for ticket=%llu (signaled=%llu)\n",
+        fprintf(stderr, "[metal] FATAL: GPU wait timeout (300s) waiting for ticket=%llu (signaled=%llu)\n",
                 (unsigned long long)ticket, (unsigned long long)ctx->event.signaledValue);
         return -1;
     }

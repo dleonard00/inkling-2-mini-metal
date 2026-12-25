@@ -16,14 +16,7 @@ using namespace mpp::tensor_ops;
 
 constant constexpr uint INK_H = 2304u;
 constant constexpr uint INK_HQ = 24u;
-constant constexpr uint INK_HKV = 8u;
-constant constexpr uint INK_GQA = 3u;
-constant constexpr uint INK_HD = 128u;
-constant constexpr uint INK_DREL = 16u;
 constant constexpr uint INK_RELEXT = 1024u;
-constant constexpr uint INK_EXPERTS = 128u;
-constant constexpr uint INK_TOPK = 8u;
-constant constexpr uint INK_INTER = 1152u;
 constant constexpr float INK_EPS = 1e-6f;
 constant constexpr float INK_AR_SCALE = 0.020833333333333332f; // 1 / sqrt(2304) = 1 / 48
 constant constexpr float INK_QK_CLIP = 22.627416997969522f;
@@ -55,7 +48,8 @@ kernel void ink_embed_norm(
     uint lane                     [[thread_index_in_simdgroup]]
 ) {
     if (row >= p.rows) return;
-    device const bfloat* x = table + (uint64_t)ids[row] * p.H;
+    uint tid_safe = min(ids[row], 201023u);
+    device const bfloat* x = table + (uint64_t)tid_safe * p.H;
     float ss = 0.0f;
     for (uint d = tid; d < p.H; d += 256u) {
         float v = (float)x[d];
@@ -71,6 +65,30 @@ kernel void ink_embed_norm(
     device bfloat* dst = out + (uint64_t)row * p.H;
     for (uint d = tid; d < p.H; d += 256u) {
         dst[d] = (bfloat)((float)x[d] * inv * (float)weight[d]);
+    }
+}
+
+struct InkScatterMmParams {
+    uint count;
+    uint H;
+};
+
+// Overwrite h_buf[dst_rows[i]] with pre-encoded BF16 multimodal embeddings AFTER ink_embed_norm!
+// Grid: (count, 1, 1), TG: (256, 1, 1)
+kernel void ink_scatter_mm_embeds(
+    device const bfloat* mm_embeds [[buffer(0)]], // [count, H]
+    device const uint* dst_rows    [[buffer(1)]], // [count] chunk-local row indices
+    device bfloat* h_buf           [[buffer(2)]], // [M, H]
+    constant InkScatterMmParams& p [[buffer(3)]],
+    uint row                       [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_position_in_threadgroup]]
+) {
+    if (row >= p.count) return;
+    uint dst_r = dst_rows[row];
+    device const bfloat* src = mm_embeds + (uint64_t)row * p.H;
+    device bfloat* dst = h_buf + (uint64_t)dst_r * p.H;
+    for (uint d = tid; d < p.H; d += 256u) {
+        dst[d] = src[d];
     }
 }
 
@@ -1390,14 +1408,14 @@ kernel void ink_dynamic_conv_prefill(
 
 struct InkPrepParams {
     uint rows;
-    uint in_stride;    // 15120 (local in_proj) or 13072 (global q_proj)
-    uint r_col_off;    // 8192 (local) or 6144 (global)
-    uint kv_ring;      // 1024 for local SWA, or max_global_ctx for global
+    uint in_stride;    // 8600 (local in_proj) or 6552 (global/looped q_proj)
+    uint r_col_off;    // 5120 (local) or 3072 (global/looped)
+    uint kv_ring;      // 9216 for local SWA, or active_global_ctx for global
     uint is_global;    // bit0: global log_tau, bit1: hm_q, bit2: tree_mode (phys KV pos = tree_base_pos + row)
     uint log_floor;    // 8192
     float log_alpha;   // 0.1
-    uint slot_kv_stride; // elements per slot in k_cache/v_cache (= 8 * kv_ring * 128)
     uint tree_base_pos;
+    uint64_t slot_kv_stride; // elements per slot in k_cache/v_cache (= 8 * kv_ring * 128)
 };
 
 // Grid: (rows, 64, 1), TG: (128, 1, 1)
@@ -1500,14 +1518,14 @@ kernel void ink_qkv_prep(
 
 struct InkAttnParams {
     uint rows;
-    uint in_stride;    // 15120 (local) or 13072 (global)
-    uint gate_col_off; // 8960 (local) or 6912 (global)
-    uint sink_col_off; // 15104 (local) or 13056 (global)
-    uint kv_ring;      // 1024 (local) or max_global_ctx (global)
+    uint in_stride;    // 8600 (local) or 6552 (global/looped)
+    uint gate_col_off; // 5504 (local) or 3456 (global/looped)
+    uint sink_col_off; // 8576 (local) or 6528 (global/looped)
+    uint kv_ring;      // 9216 (local) or active_global_ctx (global)
     uint window;       // 1024 (local) or 0 (global)
     uint num_splits;   // 1 for single-pass fused gate, >1 for split-KV
-    uint slot_kv_stride;
     uint tree_base_pos;
+    uint64_t slot_kv_stride;
     uint tree_br_off[4]; // [1..3] > 0 enables multi-branch speculative tree KV indirection!
 };
 
@@ -1681,12 +1699,13 @@ kernel void ink_attn_merge_gate(
 struct InkFlashParams {
     uint L;
     uint start_pos;    // absolute position of row 0
-    uint in_stride;    // 15120 or 13072
+    uint in_stride;    // 8600 or 6552
     uint gate_col_off;
     uint sink_col_off;
-    uint kv_ring;      // 1024 (local) or max_global_ctx (global)
+    uint kv_ring;      // 9216 (local) or active_global_ctx (global)
     uint window;       // 1024 (local) or 0 (global)
-    uint slot_kv_off;  // slot * slot_kv_stride (or 0 for slot 0)
+    uint _pad0;
+    uint64_t slot_kv_off; // slot * slot_kv_stride (64-bit, overflow-free up to 1M+ ctx!)
 };
 
 // Grid: (ceil(L/32), 48, 1), TG: (128, 1, 1)
@@ -4515,8 +4534,30 @@ struct InkDsparkQkvParams {
     uint slot_base_pos[64];
 };
 
+// 60-digit-exact Q0.64 turns-per-position table for DSpark RoPE (theta=1e6, HD=128)
+// Eliminates FP32 angle phase loss at pos = 262K..1M (< 3.8e-7 rad error up to pos = 2^32!)
+constant constexpr uint64_t DSP_ROPE_STEP_Q64[64] = {
+    0x28be60db9391054aull, 0x20d53d2925f67455ull, 0x1a754bcdf1528959ull, 0x1552352f8941b08dull,
+    0x112e743e936615eeull, 0x0dd875b948b28eadull, 0x0b28467931a8dd3dull, 0x08fdb50634ad64e9ull,
+    0x073ed00d7f5d2561ull, 0x05d6afb33f733a7bull, 0x04b47b368f3b0d41ull, 0x03ca9f315c34f772ull,
+    0x030e2b042f8045f4ull, 0x02764dd2da302666ull, 0x01fbecf10dbdd0deull, 0x01994ece8966ef84ull,
+    0x0149d66800919d8cull, 0x0109cc07b015a4ebull, 0x00d630c00191eafbull, 0x00ac9a8b11cb9296ull,
+    0x008b176173e0158cull, 0x007015edf6892b10ull, 0x005a52c769d29a9full, 0x0048c94f8f79e94eull,
+    0x003aa782077acd6full, 0x002f442137d117bbull, 0x002616cb87806cceull, 0x001eb19a1cf78363ull,
+    0x0018bbfcb87996fdull, 0x0013ee9518d1aadcull, 0x00100fe04cd6d8faull, 0x000cf185f65ff0feull,
+    0x000a6e2d468c2d51ull, 0x000867bdbcb5c01eull, 0x0006c5f6bbe3aaa2ull, 0x0005754d1a81587full,
+    0x000466011629d480ull, 0x00038b61b8a6110aull, 0x0002db34db71109bull, 0x00024d3cad9ee4b5ull,
+    0x0001dad5016848ffull, 0x00017ea3c3643613ull, 0x00013458e2f59024ull, 0x0000f87aac61553dull,
+    0x0000c83c2a081074ull, 0x0000a15b9a548735ull, 0x0000820768b7bde8ull, 0x000068c8660680c0ull,
+    0x000054703b647f64ull, 0x0000440b458d556aull, 0x000036d52f1b06a3ull, 0x00002c2fc14c3c4eull,
+    0x0000239b7d4cc4a1ull, 0x00001cb1a55dd54bull, 0x0000171f6e711b4aull, 0x000012a220a7cd4aull,
+    0x00000f03f853d5b6ull, 0x00000c19a21a93bcull, 0x000009c0341a7f16ull, 0x000007db8bce124full,
+    0x00000654fd1ccb29ull, 0x0000051a42d73feaull, 0x0000041ca3eab5faull, 0x00000350430ff7cbull,
+};
+
 inline float dspark_rope_angle(uint d, uint pos) {
-    return (float)pos * metal::precise::pow(1e6f, -(float)(d & 63u) / 64.0f);
+    uint64_t frac_q64 = (uint64_t)pos * DSP_ROPE_STEP_Q64[d & 63u];
+    return (float)(frac_q64 >> 40) * (6.28318530717958647692f / 16777216.0f);
 }
 
 // Grid: (rows * 32, 1, 1) for mode 0 (24Q + 8K) or (rows * 8, 1, 1) for mode 1 (8 ctx K+V), TG: (128, 1, 1)
@@ -6289,8 +6330,8 @@ struct InkFusedConvPrepParams {
     uint prep_flags;     // bit0: is_global (dynamic conv + log_tau), bit1: hm_q, bit2: tree_mode
     uint log_floor;
     float log_alpha;
-    uint slot_kv_stride;
     uint tree_base_pos;
+    uint64_t slot_kv_stride;
     uint k_stride;
     uint k_col_off;
     uint v_stride;
@@ -6298,6 +6339,7 @@ struct InkFusedConvPrepParams {
     uint conv_flags;     // bit4: save_xp, bit5: var_rows, bit6: tree_mode
     uint n_slots;
     uint rows_per_slot;
+    uint _pad0;
     uint slot_off[64];
     uint slot_cnt[64];
     uint slot_id[64];

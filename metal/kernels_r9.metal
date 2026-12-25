@@ -394,9 +394,8 @@ struct InkFlashSkParams {
     uint sink_col_off;
     uint kv_ring;
     uint window;
-    uint slot_kv_off;
     uint num_splits;
-    uint _p0, _p1, _p2;
+    uint64_t slot_kv_off;
 };
 
 // Grid: (ceil(L/32), 24, num_splits), TG: (128, 1, 1)

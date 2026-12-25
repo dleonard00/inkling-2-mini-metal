@@ -81,8 +81,7 @@ struct InkBlkAttnParams {
     uint32_t sink_col_off;
     uint32_t kv_ring;
     uint32_t window;
-    uint32_t slot_kv_stride;
-    uint32_t _pad;
+    uint64_t slot_kv_stride;
     uint32_t slot_off[64];
     uint32_t slot_cnt[64];
     uint32_t slot_id[64];

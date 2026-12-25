@@ -1,6 +1,7 @@
 #pragma once
 #include <arm_neon.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -43,29 +44,40 @@ struct LayerDiag {
 class Inkling2Engine {
 public:
     static constexpr uint32_t MAX_SLOTS = 64;
-    static constexpr uint32_t LONG_SLOTS = 4;      // Move 37 R9: 4 full 32K/9216 slots (9.6 GiB) + lazy 64-slot compact pool (19 GiB) -> -1.9s cold start!
+    static constexpr uint32_t LONG_SLOTS = 4;      // Move 37 R9: 4 full 32K/9216 slots (9.6 GiB) + lazy 64-slot compact pool (19 GiB) + lazy xlong global pool (up to 1M!)
     static constexpr uint32_t SWA_RING_COMPACT = 1536;
     static constexpr uint32_t GLOBAL_CTX_COMPACT = 2048;
     static constexpr uint32_t DSP_CTX_RING = 1152; // SWA_WIN(1024) + 128 headroom for single-pass prefix checkpoint
-    static constexpr uint32_t MAX_GLOBAL_CTX = 32768;
+    static constexpr uint32_t BASE_GLOBAL_CTX = 32768;
+    static constexpr uint32_t NATIVE_MAX_GLOBAL_CTX = 1048576; // Native Inkling-2-Mini model_max_length (1M)
+    static constexpr uint32_t MAX_GLOBAL_CTX = BASE_GLOBAL_CTX;
     static constexpr uint32_t MAX_M = 8192;
     static constexpr uint32_t MAX_VERIFY_B = 128;
-    static constexpr uint32_t MAX_SPLITS = 16;
+    static constexpr uint32_t MAX_SPLITS = 64;
+    static constexpr uint32_t PART_ROW_SPLITS = 2048;
     static constexpr uint32_t TOPK_MAX_K = 64;
     static constexpr uint32_t TOPK_CHUNKS = (VOCAB + 1023u) / 1024u;
+    enum KvPoolMode : uint8_t { KV_LONG_32K = 0, KV_COMPACT_2K = 1, KV_XLONG = 2 };
     uint32_t n_slots = MAX_SLOTS; // Runtime active slot count (64 on >=256 GiB Macs, 16 on >=96 GiB, 8 on >=60 GiB)
-    bool compact_kv_mode = false; // When true, all active slots use compact 64-slot KV pool (k_cache_c/v_cache_c)
+    uint32_t max_global_ctx = NATIVE_MAX_GLOBAL_CTX; // Runtime served max context (1M on >=256 GiB, 256K on >=96 GiB, 128K on >=60 GiB)
+    uint32_t xlong_slots = 2;     // Max concurrent slots in lazy ultra-long global KV pool (2 up to 256K, 1 above 256K)
+    uint32_t xlong_active_slots = 0; // Active slot count in currently allocated Tier-2 pool
+    uint32_t xlong_ctx = 0;       // Currently allocated Tier-2 global KV capacity (0 until first >32K request!)
+    KvPoolMode kv_mode = KV_LONG_32K;
+    bool compact_kv_mode = false; // Mirrors (kv_mode == KV_COMPACT_2K)
 
     MMContext* ctx = nullptr;
     ModelWeights weights;
     std::unique_ptr<ergo::MetalArena> kv_arena;
     std::unique_ptr<ergo::MetalArena> kv_compact_arena;
+    std::unique_ptr<ergo::MetalArena> kv_xlong_arena;
     std::unique_ptr<ergo::MetalArena> scratch_arena;
     MMArgTable* at = nullptr;
 
     // Pipelines
     MMPipeline* p_first_touch = nullptr;
     MMPipeline* p_embed_norm = nullptr;
+    MMPipeline* p_scatter_mm_embeds = nullptr;
     MMPipeline* p_rms_norm = nullptr;
     MMPipeline* p_attn_res_mix_norm = nullptr;
     MMPipeline* p_loop_messages_norm = nullptr;
@@ -239,10 +251,47 @@ public:
     inline void enc_barrier() { mm_enc_barrier(ctx); cur_fwd_barriers++; }
 
     // Separate KV & Conv caches per VISIT (0..47)
-    ergo::Slice k_cache[N_VISITS];      // Long-ctx pool [LONG_SLOTS, HKV, 9216/32768, HD]
+    ergo::Slice k_cache[N_VISITS];      // Eager Tier-1 pool [LONG_SLOTS, HKV, 9216/32768, HD]
     ergo::Slice v_cache[N_VISITS];
-    ergo::Slice k_cache_c[N_VISITS];    // Lazy compact pool [n_slots, HKV, 1536/2048, HD]
+    ergo::Slice k_cache_c[N_VISITS];    // Lazy Tier-0 compact pool [n_slots, HKV, 1536/2048, HD]
     ergo::Slice v_cache_c[N_VISITS];
+    ergo::Slice k_cache_xl[N_VISITS];   // Lazy Tier-2 ultra-long global pool [xlong_slots, HKV, xlong_ctx, HD] (8 global visits only!)
+    ergo::Slice v_cache_xl[N_VISITS];
+
+    uint32_t max_ctx() const { return max_global_ctx; }
+    uint32_t base_global_ctx() const { return BASE_GLOBAL_CTX; }
+    uint32_t active_global_ctx() const {
+        if (kv_mode == KV_COMPACT_2K && kv_compact_arena) return GLOBAL_CTX_COMPACT;
+        if (kv_mode == KV_XLONG && kv_xlong_arena)        return xlong_ctx;
+        return BASE_GLOBAL_CTX;
+    }
+    uint32_t active_swa_ring() const {
+        if (kv_mode == KV_COMPACT_2K && kv_compact_arena) return SWA_RING_COMPACT;
+        return SWA_RING;
+    }
+    uint32_t active_kv_ring(uint32_t v) const {
+        return weights.layers[VISIT_ORDER[v]].is_global ? active_global_ctx() : active_swa_ring();
+    }
+    uint32_t active_mode_slots() const {
+        if (kv_mode == KV_COMPACT_2K) return n_slots;
+        if (kv_mode == KV_XLONG)      return (xlong_active_slots > 0u) ? xlong_active_slots : std::min(xlong_slots, std::min(n_slots, LONG_SLOTS));
+        return std::min(n_slots, LONG_SLOTS);
+    }
+    const ergo::Slice& active_k_slice(uint32_t v) const {
+        if (kv_mode == KV_COMPACT_2K && kv_compact_arena) return k_cache_c[v];
+        if (kv_mode == KV_XLONG && kv_xlong_arena && weights.layers[VISIT_ORDER[v]].is_global) return k_cache_xl[v];
+        return k_cache[v];
+    }
+    const ergo::Slice& active_v_slice(uint32_t v) const {
+        if (kv_mode == KV_COMPACT_2K && kv_compact_arena) return v_cache_c[v];
+        if (kv_mode == KV_XLONG && kv_xlong_arena && weights.layers[VISIT_ORDER[v]].is_global) return v_cache_xl[v];
+        return v_cache[v];
+    }
+    void set_max_ctx(uint32_t req_ctx) {
+        if (req_ctx < BASE_GLOBAL_CTX) req_ctx = BASE_GLOBAL_CTX;
+        if (req_ctx > NATIVE_MAX_GLOBAL_CTX) req_ctx = NATIVE_MAX_GLOBAL_CTX;
+        max_global_ctx = req_ctx;
+    }
     ergo::Slice k_conv_st[N_VISITS];    // [MAX_SLOTS, 3, 1024] F32
     ergo::Slice v_conv_st[N_VISITS];    // [MAX_SLOTS, 3, 1024] F32
     ergo::Slice attn_conv_st[N_VISITS]; // [MAX_SLOTS, 3, H] F32
@@ -321,9 +370,11 @@ public:
     };
     struct InkBlkAttnParams {
         uint32_t n_slots, in_stride, gate_col_off, sink_col_off;
-        uint32_t kv_ring, window, slot_kv_stride, _pad;
+        uint32_t kv_ring, window;
+        uint64_t slot_kv_stride;
         uint32_t slot_off[64], slot_cnt[64], slot_id[64];
     };
+    static_assert(sizeof(InkBlkAttnParams) == 800, "InkBlkAttnParams ABI mismatch");
     ergo::Slice rb_ptrs_buf;
     uint32_t pending_rb_count = 0u;
     uint32_t pending_rb_var_xp = 1u;
@@ -497,6 +548,7 @@ public:
         if (!ctx) return;
         mm_residency_release(ctx);
         scratch_arena.reset();
+        kv_xlong_arena.reset();
         kv_compact_arena.reset();
         kv_arena.reset();
         weights.df2_arena.reset();
@@ -504,7 +556,7 @@ public:
         weights.shared_arena.reset();
         if (at) { mm_argtable_destroy(at); at = nullptr; }
         auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
-        dp(p_first_touch); dp(p_embed_norm); dp(p_rms_norm); dp(p_attn_res_mix_norm);
+        dp(p_first_touch); dp(p_embed_norm); dp(p_scatter_mm_embeds); dp(p_rms_norm); dp(p_attn_res_mix_norm);
         dp(p_loop_messages_norm); dp(p_cross_pass_msg); dp(p_ctrl_prep_mixed); dp(p_ctrl_apply_norm); dp(p_ctrl_apply_nax);
         dp(p_ctrl_down_b16); dp(p_ctrl_mix_h);
         dp(p_loop_attn_prep); dp(p_loop_mlp_prep); dp(p_ctrl_down_qkv_b16); dp(p_ctrl_mix_qkv_h); dp(p_rms_norm_qkv);
@@ -572,6 +624,7 @@ public:
         struct PsoItem { MMPipeline** dst; const char* name; };
         const PsoItem pso_list[] = {
             {&p_embed_norm, "ink_embed_norm"},
+            {&p_scatter_mm_embeds, "ink_scatter_mm_embeds"},
             {&p_rms_norm, "ink_rms_norm"},
             {&p_attn_res_mix_norm, "ink_attn_res_mix_norm"},
             {&p_loop_messages_norm, "ink_loop_messages_norm"},
@@ -788,6 +841,13 @@ public:
         if (const char* e = std::getenv("INK_NGRAM"))      use_ngram    = (std::atoi(e) != 0);
         n_slots = (di.memory_size >= (256ull << 30)) ? MAX_SLOTS : ((di.memory_size >= (96ull << 30)) ? 16u : ((di.memory_size >= (60ull << 30)) ? 8u : 4u));
         if (const char* e = std::getenv("INK_MAX_SLOTS"))  n_slots = (uint32_t)std::clamp(std::atoi(e), 4, (int)MAX_SLOTS);
+        max_global_ctx = (di.memory_size >= (256ull << 30)) ? NATIVE_MAX_GLOBAL_CTX
+                       : ((di.memory_size >= (96ull << 30)) ? 262144u
+                       : ((di.memory_size >= (60ull << 30)) ? 131072u : BASE_GLOBAL_CTX));
+        xlong_slots = (di.memory_size >= (256ull << 30)) ? 2u : 1u;
+        if (const char* e = std::getenv("INK_MAX_CTX")) set_max_ctx((uint32_t)std::strtoul(e, nullptr, 10));
+        else if (const char* e = std::getenv("MAX_CTX")) set_max_ctx((uint32_t)std::strtoul(e, nullptr, 10));
+        if (const char* e = std::getenv("INK_XLONG_SLOTS")) xlong_slots = (uint32_t)std::clamp(std::atoi(e), 1, (int)LONG_SLOTS);
         at = mm_argtable_create(ctx, 24);
 
         auto t0 = std::chrono::steady_clock::now();
@@ -795,8 +855,8 @@ public:
         for (size_t t = 0; t < N_PSO_THREADS; ++t) pso_threads[t].join();
         if (!w_ok) return false;
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[engine] Weights + %zu PSOs (4T parallel) ready in %.2fs (n_slots=%u, gpu_topk=%d, ngram=%d)\n",
-                n_psos + 2, load_s, n_slots, use_gpu_topk ? 1 : 0, use_ngram ? 1 : 0);
+        fprintf(stderr, "[engine] Weights + %zu PSOs (4T parallel) ready in %.2fs (n_slots=%u, max_ctx=%u, base_ctx=%u, xlong_slots=%u, gpu_topk=%d, ngram=%d)\n",
+                n_psos + 2, load_s, n_slots, max_global_ctx, BASE_GLOBAL_CTX, xlong_slots, use_gpu_topk ? 1 : 0, use_ngram ? 1 : 0);
 
         // Move 37 R9 Elastic Dual-Pool Lazy KV:
         //  - Eager kv_arena holds LONG_SLOTS (4) full 32K/9216 slots (~9.63 GiB) + DFlash2 KV (~2.18 GiB) = 1 single 12 GiB slab!
@@ -808,12 +868,12 @@ public:
         uint64_t kv_hint_mb = (uint64_t)long_n * 2500ull + (uint64_t)n_slots * (use_dflash2() ? 42ull : 36ull) + 128ull;
         kv_arena = std::make_unique<ergo::MetalArena>(ctx, ergo::MetalArena::SLAB_SIZE, kv_hint_mb << 20, false, false);
         const size_t xp_rows = std::max<size_t>((size_t)n_slots * 11u, (size_t)(3u + MAX_VERIFY_B));
-        uint64_t sc_hint_mb = (use_dflash2() ? 3456ull : 3392ull) + (is_ultra ? (uint64_t)n_slots * 18ull : 0ull);
+        uint64_t sc_hint_mb = (use_dflash2() ? 3480ull : 3416ull) + (is_ultra ? (uint64_t)n_slots * 18ull : 0ull);
         scratch_arena = std::make_unique<ergo::MetalArena>(ctx, 4ull << 30, sc_hint_mb << 20, false, false);
         auto& st_arena = is_ultra ? scratch_arena : kv_arena;
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             uint32_t l = VISIT_ORDER[v];
-            uint32_t ring = weights.layers[l].is_global ? MAX_GLOBAL_CTX : SWA_RING;
+            uint32_t ring = weights.layers[l].is_global ? BASE_GLOBAL_CTX : SWA_RING;
             size_t kv_bytes = (size_t)long_n * HKV * ring * HD * 2ull;
             k_cache[v]      = kv_arena->alloc(kv_bytes);
             v_cache[v]      = kv_arena->alloc(kv_bytes);
@@ -873,8 +933,8 @@ public:
         r_buf          = scratch_arena->alloc((size_t)MAX_M * 384ull * 2ull);
         attn_out       = scratch_arena->alloc((size_t)MAX_M * 3072ull * 2ull);
         o_out          = scratch_arena->alloc((size_t)MAX_M * H * 2ull);
-        part_o         = scratch_arena->alloc((size_t)32u * HQ * MAX_SPLITS * HD * 4ull);
-        part_ml        = scratch_arena->alloc((size_t)32u * HQ * MAX_SPLITS * 8ull);
+        part_o         = scratch_arena->alloc((size_t)PART_ROW_SPLITS * HQ * HD * 4ull);
+        part_ml        = scratch_arena->alloc((size_t)PART_ROW_SPLITS * HQ * 8ull);
         router_logits  = scratch_arena->alloc((size_t)MAX_M * N_EXPERTS * 4ull);
         router_ids     = scratch_arena->alloc((size_t)MAX_M * TOP_K * 4ull);
         router_w       = scratch_arena->alloc((size_t)MAX_M * TOP_K * 4ull);
@@ -992,9 +1052,70 @@ public:
                 n_slots, SWA_RING_COMPACT, GLOBAL_CTX_COMPACT, dt_ms);
     }
 
+    void ensure_xlong_kv(uint32_t need_ctx) {
+        if (need_ctx <= BASE_GLOBAL_CTX) return;
+        uint32_t tier = BASE_GLOBAL_CTX * 2u; // 65536 -> 131072 -> 262144 -> 524288 -> 1048576
+        while (tier < need_ctx && tier < max_global_ctx) tier <<= 1u;
+        if (tier > max_global_ctx) tier = max_global_ctx;
+        // Align to 128 for BK=128 NAX FlashPrefill
+        tier = (tier + 127u) & ~127u;
+        if (kv_xlong_arena && xlong_ctx >= tier) return;
+
+        auto t0 = std::chrono::steady_clock::now();
+        flush_pending_conv_rollbacks();
+        flush_pending_observe();
+        exact_snap.valid = false;
+        if (kv_xlong_arena) {
+            kv_xlong_arena.reset();
+            xlong_ctx = 0u;
+            xlong_active_slots = 0u;
+        }
+        // Up to 262K: 2 concurrent slots (4/8/16 GiB). Above 262K (512K/1M): 1 slot (16/32 GiB) -> saves 32 GiB footprint!
+        const uint32_t xl_n = (tier > 262144u) ? 1u : std::min(xlong_slots, std::min(n_slots, LONG_SLOTS));
+        // Only the 8 global visits expand! Local SWA visits keep reusing SWA_RING=9216 in kv_arena.
+        // 8 global visits * 2 (K+V) * xl_n * 8 HKV * tier * 128 HD * 2 B = xl_n * tier * 32 KiB
+        const uint64_t total_bytes = (uint64_t)xl_n * 8ull * 2ull * HKV * (uint64_t)tier * HD * 2ull;
+        kv_xlong_arena = std::make_unique<ergo::MetalArena>(ctx, ergo::MetalArena::SLAB_SIZE, total_bytes, false, false);
+        for (uint32_t v = 0; v < N_VISITS; ++v) {
+            if (!weights.layers[VISIT_ORDER[v]].is_global) {
+                k_cache_xl[v] = {};
+                v_cache_xl[v] = {};
+                continue;
+            }
+            size_t kv_bytes = (size_t)xl_n * HKV * (size_t)tier * HD * 2ull;
+            k_cache_xl[v] = kv_xlong_arena->alloc(kv_bytes);
+            v_cache_xl[v] = kv_xlong_arena->alloc(kv_bytes);
+        }
+        mm_residency_commit(ctx);
+        xlong_ctx = tier;
+        xlong_active_slots = xl_n;
+        double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "[engine] Lazy xlong global KV arena allocated: %.2f/%.2f GiB (%u slots x %u global ctx, 8 global visits) in %.1f ms\n",
+                (double)kv_xlong_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)kv_xlong_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
+                xl_n, xlong_ctx, dt_ms);
+    }
+
+    void set_kv_mode(KvPoolMode mode, uint32_t need_ctx = BASE_GLOBAL_CTX) {
+        if (mode == KV_COMPACT_2K) {
+            ensure_compact_kv();
+        } else if (mode == KV_XLONG) {
+            if (need_ctx <= BASE_GLOBAL_CTX || max_global_ctx <= BASE_GLOBAL_CTX) {
+                mode = KV_LONG_32K;
+            } else {
+                ensure_xlong_kv(need_ctx);
+                if (!kv_xlong_arena || xlong_ctx == 0u) mode = KV_LONG_32K;
+            }
+        }
+        if (kv_mode != mode) {
+            exact_snap.valid = false;
+        }
+        kv_mode = mode;
+        compact_kv_mode = (mode == KV_COMPACT_2K);
+    }
+
     void set_compact_kv_mode(bool enable) {
-        if (enable) ensure_compact_kv();
-        compact_kv_mode = enable;
+        set_kv_mode(enable ? KV_COMPACT_2K : KV_LONG_32K, BASE_GLOBAL_CTX);
     }
 
     void queue_conv_rollback(uint32_t slot, uint32_t accepted, uint32_t n_drafts, bool var_xp) {
@@ -1132,7 +1253,7 @@ public:
     // Safe whenever slot `dst_slot` ALREADY ran `prefix_len` exact tokens AND has not overwritten its SWA/DF2 ring!
     bool reuse_live_slot_prefix(uint32_t src_prefix_slot, uint32_t dst_slot, uint32_t prefix_len) {
         uint32_t long_n = std::min(n_slots, LONG_SLOTS);
-        if (compact_kv_mode || src_prefix_slot == dst_slot || src_prefix_slot >= long_n || dst_slot >= long_n || prefix_len == 0u) return false;
+        if (kv_mode != KV_LONG_32K || src_prefix_slot == dst_slot || src_prefix_slot >= long_n || dst_slot >= long_n || prefix_len == 0u) return false;
         if (slot_pos[dst_slot] < prefix_len) return false;
         uint32_t extra = slot_pos[dst_slot] - prefix_len;
         if (extra >= (SWA_RING - SWA_WIN)) return false;
@@ -1169,8 +1290,8 @@ public:
     // GPU-Accelerated Active-Window Slot Copy (copies ONLY active SWA-1024 wrapped ring + global prefix + convs + DSpark/DFlash2 KV!)
     // Replaces 838 MB single-thread CPU memcpy (~200 ms) with single-CB GPU copy (~0.8 ms = 250x faster!)
     void copy_slot_state(uint32_t src_slot, uint32_t dst_slot, uint32_t prefix_len) {
-        uint32_t long_n = std::min(n_slots, LONG_SLOTS);
-        if (compact_kv_mode || src_slot == dst_slot || src_slot >= long_n || dst_slot >= long_n) return;
+        uint32_t mode_n = active_mode_slots();
+        if (kv_mode == KV_COMPACT_2K || src_slot == dst_slot || src_slot >= mode_n || dst_slot >= mode_n) return;
         if (exact_snap.valid && exact_snap.slot_id == dst_slot) exact_snap.valid = false;
         if (exact_snap.valid && exact_snap.df2_backed_up && exact_snap.df2_backup_slot == dst_slot) exact_snap.df2_backed_up = false;
         flush_pending_conv_rollbacks();
@@ -1193,7 +1314,9 @@ public:
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             uint32_t l = VISIT_ORDER[v];
             bool is_glob = weights.layers[l].is_global;
-            uint32_t ring = is_glob ? MAX_GLOBAL_CTX : SWA_RING;
+            uint32_t ring = active_kv_ring(v);
+            const auto& ks = active_k_slice(v);
+            const auto& vs = active_v_slice(v);
             if (prefix_len > 0u) {
                 if (is_glob) {
                     uint32_t copy_n = std::min(prefix_len, ring);
@@ -1201,8 +1324,8 @@ public:
                     for (uint32_t kh = 0; kh < HKV; ++kh) {
                         size_t src_b = ((size_t)src_slot * HKV + kh) * ring * HD * 2ull;
                         size_t dst_b = ((size_t)dst_slot * HKV + kh) * ring * HD * 2ull;
-                        mm_enc_copy_buf(ctx, k_cache[v].buf, k_cache[v].offset + src_b, k_cache[v].buf, k_cache[v].offset + dst_b, nbytes);
-                        mm_enc_copy_buf(ctx, v_cache[v].buf, v_cache[v].offset + src_b, v_cache[v].buf, v_cache[v].offset + dst_b, nbytes);
+                        mm_enc_copy_buf(ctx, ks.buf, ks.offset + src_b, ks.buf, ks.offset + dst_b, nbytes);
+                        mm_enc_copy_buf(ctx, vs.buf, vs.offset + src_b, vs.buf, vs.offset + dst_b, nbytes);
                     }
                 } else {
                     // Copy ONLY active wrapped SWA window [max(0, prefix_len - SWA_WIN) .. prefix_len - 1]
@@ -1216,11 +1339,11 @@ public:
                     for (uint32_t kh = 0; kh < HKV; ++kh) {
                         size_t src_h = ((size_t)src_slot * HKV + kh) * SWA_RING * HD * 2ull;
                         size_t dst_h = ((size_t)dst_slot * HKV + kh) * SWA_RING * HD * 2ull;
-                        mm_enc_copy_buf(ctx, k_cache[v].buf, k_cache[v].offset + src_h + lo_b, k_cache[v].buf, k_cache[v].offset + dst_h + lo_b, b1);
-                        mm_enc_copy_buf(ctx, v_cache[v].buf, v_cache[v].offset + src_h + lo_b, v_cache[v].buf, v_cache[v].offset + dst_h + lo_b, b1);
+                        mm_enc_copy_buf(ctx, ks.buf, ks.offset + src_h + lo_b, ks.buf, ks.offset + dst_h + lo_b, b1);
+                        mm_enc_copy_buf(ctx, vs.buf, vs.offset + src_h + lo_b, vs.buf, vs.offset + dst_h + lo_b, b1);
                         if (n2 > 0u) {
-                            mm_enc_copy_buf(ctx, k_cache[v].buf, k_cache[v].offset + src_h, k_cache[v].buf, k_cache[v].offset + dst_h, b2);
-                            mm_enc_copy_buf(ctx, v_cache[v].buf, v_cache[v].offset + src_h, v_cache[v].buf, v_cache[v].offset + dst_h, b2);
+                            mm_enc_copy_buf(ctx, ks.buf, ks.offset + src_h, ks.buf, ks.offset + dst_h, b2);
+                            mm_enc_copy_buf(ctx, vs.buf, vs.offset + src_h, vs.buf, vs.offset + dst_h, b2);
                         }
                     }
                 }
@@ -1256,7 +1379,7 @@ public:
     // right AFTER first token is emitted, keeping target KV live in `slot` (up to 8,192 gen tokens headroom!).
     void capture_exact_snapshot(uint32_t slot, const std::vector<uint32_t>& pids) {
         uint32_t long_n = std::min(n_slots, LONG_SLOTS);
-        if (compact_kv_mode || slot >= long_n || pids.size() < 256u) return;
+        if (kv_mode != KV_LONG_32K || slot >= long_n || pids.size() < 256u) return;
         flush_pending_conv_rollbacks();
         exact_snap.valid = true;
         exact_snap.slot_id = slot;
@@ -1290,7 +1413,7 @@ public:
     // Captures deterministic greedy header+first-visible prefix (~3-6 tokens) + conv states at slot_pos[slot]
     // AFTER first visible SSE bytes stream -> 4K & 16K exact-repeat warm HTTP TTFT drops to < 1.5 ms!
     void capture_exact_t0_visible(uint32_t slot, const std::vector<uint32_t>& emitted_prefix) {
-        if (!exact_snap.valid || exact_snap.slot_id != slot || compact_kv_mode) return;
+        if (!exact_snap.valid || exact_snap.slot_id != slot || kv_mode != KV_LONG_32K) return;
         if (emitted_prefix.size() < 2u || emitted_prefix.size() > 16u) return;
         flush_pending_conv_rollbacks();
         uint32_t expected_pos = exact_snap.exact_len + (uint32_t)emitted_prefix.size() - 1u;
@@ -1380,7 +1503,7 @@ public:
     // stays 100% live even if the first request generates > 128 tokens!
     void backup_exact_df2_kv(uint32_t backup_slot) {
         uint32_t long_n = std::min(n_slots, LONG_SLOTS);
-        if (!exact_snap.valid || compact_kv_mode || !weights.dflash2.loaded) return;
+        if (!exact_snap.valid || kv_mode != KV_LONG_32K || !weights.dflash2.loaded) return;
         if (backup_slot >= long_n || backup_slot == exact_snap.slot_id) return;
         if (slot_pos[exact_snap.slot_id] < exact_snap.exact_len) return;
         if ((slot_pos[exact_snap.slot_id] - exact_snap.exact_len) >= (DF2_RING - DF2_WIN)) return;
@@ -1401,7 +1524,7 @@ public:
     }
 
     bool matches_exact_repeat(const std::vector<uint32_t>& pids) const {
-        if (!exact_snap.valid || compact_kv_mode) return false;
+        if (!exact_snap.valid || kv_mode != KV_LONG_32K) return false;
         if (pids.size() != exact_snap.prompt_ids.size() || pids.empty()) return false;
         return std::memcmp(pids.data(), exact_snap.prompt_ids.data(), pids.size() * sizeof(uint32_t)) == 0;
     }
@@ -1499,7 +1622,7 @@ public:
     // Copies active KV window + single-pass ckpt_* conv states + DFlash2/DSpark KV (~0.8 ms GPU blit, zero extra prefill pass!)
     void commit_prefix_checkpoint(uint32_t src_slot, uint32_t dst_slot, uint32_t prefix_len) {
         uint32_t long_n = std::min(n_slots, LONG_SLOTS);
-        if (compact_kv_mode || src_slot == dst_slot || src_slot >= long_n || dst_slot >= long_n || prefix_len == 0u) return;
+        if (kv_mode != KV_LONG_32K || src_slot == dst_slot || src_slot >= long_n || dst_slot >= long_n || prefix_len == 0u) return;
         flush_pending_conv_rollbacks();
         flush_pending_observe();
         slot_pos[dst_slot] = prefix_len;
@@ -1614,12 +1737,10 @@ public:
             }
             if (need_kv_blit && accepted > 0u) {
                 const bool is_glob = weights.layers[VISIT_ORDER[v]].is_global;
-                const bool use_ckv = compact_kv_mode && (kv_compact_arena != nullptr);
-                const uint32_t ring = is_glob ? (use_ckv ? GLOBAL_CTX_COMPACT : MAX_GLOBAL_CTX)
-                                              : (use_ckv ? SWA_RING_COMPACT   : SWA_RING);
+                const uint32_t ring = active_kv_ring(v);
                 const size_t slot_off = (size_t)slot * HKV * ring * HD;
-                uint16_t* kbuf = (uint16_t*)(use_ckv ? k_cache_c[v].cpu_ptr : k_cache[v].cpu_ptr) + slot_off;
-                uint16_t* vbuf = (uint16_t*)(use_ckv ? v_cache_c[v].cpu_ptr : v_cache[v].cpu_ptr) + slot_off;
+                uint16_t* kbuf = (uint16_t*)active_k_slice(v).cpu_ptr + slot_off;
+                uint16_t* vbuf = (uint16_t*)active_v_slice(v).cpu_ptr + slot_off;
                 for (uint32_t kh = 0; kh < HKV; ++kh) {
                     size_t hoff = (size_t)kh * ring * HD;
                     for (uint32_t i = 0; i < accepted; ++i) {
@@ -1662,6 +1783,7 @@ public:
 
 private:
     struct InkEmbedParams { uint32_t rows, H; };
+    struct InkScatterMmParams { uint32_t count, H; };
     struct InkNormParams { uint32_t rows, H, in_is_f32, out_is_f32; };
     struct InkARParams { uint32_t rows, n_blocks, rows_stride, n_queries, H, save_hn_slot, partial_is_f32, flags; };
     struct InkLoopParams { uint32_t rows, msg_idx, rows_stride, _pad; };
@@ -1672,14 +1794,20 @@ private:
     struct InkFusedConvPrepParams {
         uint32_t rows, in_stride, r_col_off, kv_ring, prep_flags, log_floor;
         float log_alpha;
-        uint32_t slot_kv_stride, tree_base_pos;
-        uint32_t k_stride, k_col_off, v_stride, v_col_off, conv_flags, n_slots, rows_per_slot;
+        uint32_t tree_base_pos;
+        uint64_t slot_kv_stride;
+        uint32_t k_stride, k_col_off, v_stride, v_col_off, conv_flags, n_slots, rows_per_slot, _pad0;
         uint32_t slot_off[64], slot_cnt[64], slot_id[64];
     };
-    struct InkPrepParams { uint32_t rows, in_stride, r_col_off, kv_ring, is_global, log_floor; float log_alpha; uint32_t slot_kv_stride, tree_base_pos; };
-    struct InkAttnParams { uint32_t rows, in_stride, gate_col_off, sink_col_off, kv_ring, window, num_splits, slot_kv_stride, tree_base_pos, tree_br_off[4]; };
-    struct InkFlashParams { uint32_t L, start_pos, in_stride, gate_col_off, sink_col_off, kv_ring, window, slot_kv_off; };
-    struct InkFlashSkParams { uint32_t L, start_pos, in_stride, gate_col_off, sink_col_off, kv_ring, window, slot_kv_off, num_splits, _p0, _p1, _p2; };
+    struct InkPrepParams { uint32_t rows, in_stride, r_col_off, kv_ring, is_global, log_floor; float log_alpha; uint32_t tree_base_pos; uint64_t slot_kv_stride; };
+    struct InkAttnParams { uint32_t rows, in_stride, gate_col_off, sink_col_off, kv_ring, window, num_splits, tree_base_pos; uint64_t slot_kv_stride; uint32_t tree_br_off[4]; };
+    struct InkFlashParams { uint32_t L, start_pos, in_stride, gate_col_off, sink_col_off, kv_ring, window, _pad0; uint64_t slot_kv_off; };
+    struct InkFlashSkParams { uint32_t L, start_pos, in_stride, gate_col_off, sink_col_off, kv_ring, window, num_splits; uint64_t slot_kv_off; };
+    static_assert(sizeof(InkFusedConvPrepParams) == 840, "InkFusedConvPrepParams ABI mismatch");
+    static_assert(sizeof(InkPrepParams) == 40, "InkPrepParams ABI mismatch");
+    static_assert(sizeof(InkAttnParams) == 56, "InkAttnParams ABI mismatch");
+    static_assert(sizeof(InkFlashParams) == 40, "InkFlashParams ABI mismatch");
+    static_assert(sizeof(InkFlashSkParams) == 40, "InkFlashSkParams ABI mismatch");
     struct InkGemmParams { uint32_t M, N, K, flags; };
     struct InkArgmaxParams { uint32_t M, V; };
     struct InkTopkParams { uint32_t B, V, K, chunks; };
@@ -2146,14 +2274,13 @@ private:
             enc_barrier();
         }
 
-        const bool use_ckv = compact_kv_mode && (kv_compact_arena != nullptr);
-        uint32_t kv_ring = lw.is_global ? (use_ckv ? GLOBAL_CTX_COMPACT : MAX_GLOBAL_CTX)
-                                        : (use_ckv ? SWA_RING_COMPACT   : SWA_RING);
-        const uint64_t kc_addr = use_ckv ? k_cache_c[v].gpu_addr : k_cache[v].gpu_addr;
-        const uint64_t vc_addr = use_ckv ? v_cache_c[v].gpu_addr : v_cache[v].gpu_addr;
-        uint32_t slot_kv_stride = HKV * kv_ring * HD;
+        const uint32_t kv_ring = active_kv_ring(v);
+        const uint64_t kc_addr = active_k_slice(v).gpu_addr;
+        const uint64_t vc_addr = active_v_slice(v).gpu_addr;
+        const uint64_t slot_kv_stride = (uint64_t)HKV * (uint64_t)kv_ring * (uint64_t)HD;
+        const uint64_t base_slot_kv_off = (uint64_t)base_slot * slot_kv_stride;
         uint32_t eff_ctx_pf = lw.is_global ? (max_pos_in_batch + 1u) : std::min(max_pos_in_batch + 1u, SWA_WIN);
-        // Move 37 R9/R10: Zero-RSS Split-KV NAX FlashPrefill on warm prefix tails (M=8..63, eff_ctx>=2048 -> reads 16K KV ONCE!)
+        // Move 37 R9/R10: Zero-RSS Split-KV NAX FlashPrefill on warm prefix tails (M=8..63, eff_ctx>=2048 -> reads 16K..1M KV ONCE!)
         // + NAX FlashAttention on single-slot contiguous verify B>=64 (K=63/K=127 PLD!)
         const bool single_contig = !var_mode && !tree_mode && (n_slots_in == 1u);
         const bool use_flash_sk = is_prefill && single_contig && (M >= 8u && M < 64u) && (eff_ctx_pf >= 2048u);
@@ -2164,7 +2291,8 @@ private:
             InkFusedConvPrepParams fp{};
             fp.rows = M; fp.in_stride = in_stride; fp.r_col_off = r_off; fp.kv_ring = kv_ring;
             fp.prep_flags = prep_flags; fp.log_floor = 8192u; fp.log_alpha = 0.1f;
-            fp.slot_kv_stride = slot_kv_stride; fp.tree_base_pos = tree_mode ? tree_lay->base_pos : 0u;
+            fp.tree_base_pos = tree_mode ? tree_lay->base_pos : 0u;
+            fp.slot_kv_stride = slot_kv_stride;
             fp.k_stride = k_stride; fp.k_col_off = k_col_off; fp.v_stride = v_stride; fp.v_col_off = v_col_off;
             fp.conv_flags = cp_ref.flags; fp.n_slots = n_slots_in; fp.rows_per_slot = rows_per_slot;
             for (uint32_t i = 0u; i < MAX_SLOTS; ++i) {
@@ -2258,7 +2386,7 @@ private:
             }
 
             uint32_t prep_flags = (lw.is_global ? 1u : 0u) | ((use_flash_pf || use_flash_sk) ? 2u : 0u);
-            InkPrepParams pp{M, in_stride, r_off, kv_ring, prep_flags, 8192u, 0.1f, slot_kv_stride, 0u};
+            InkPrepParams pp{M, in_stride, r_off, kv_ring, prep_flags, 8192u, 0.1f, 0u, slot_kv_stride};
             uint64_t pa = mm_push_constants(ctx, &pp, sizeof(pp));
             mm_enc_set_pipeline(ctx, p_qkv_prep);
             mm_argtable_set_addr(at, 0, in_proj_out.gpu_addr);
@@ -2281,7 +2409,7 @@ private:
         // 4. Banded-Sink Attention + fused sigmoid(gate_attn)
         if (use_flash_pf) {
             InkFlashParams fp{M, prefill_start_pos, in_stride, gate_off, sink_off, kv_ring,
-                              lw.is_global ? 0u : SWA_WIN, base_slot * slot_kv_stride};
+                              lw.is_global ? 0u : SWA_WIN, 0u, base_slot_kv_off};
             uint64_t pa = mm_push_constants(ctx, &fp, sizeof(fp));
             const bool run_bk128 = use_fa_bk128 && p_attn_prefill_flash_nax_bk128 && ((kv_ring % 128u) == 0u) && (M >= 64u);
             mm_enc_set_pipeline(ctx, run_bk128 ? p_attn_prefill_flash_nax_bk128 : p_attn_prefill_flash_nax);
@@ -2297,9 +2425,12 @@ private:
             mm_enc_dispatch_tg(ctx, (M + 31u) / 32u, HQ, 1, 128, 1, 1);
             enc_barrier();
         } else if (use_flash_sk) {
-            uint32_t n_splits = (M <= 32u) ? std::min<uint32_t>(8u, std::max<uint32_t>(4u, eff_ctx_pf / 2048u)) : 4u;
+            uint32_t max_sp_mem = std::max<uint32_t>(1u, PART_ROW_SPLITS / std::max<uint32_t>(1u, M));
+            uint32_t n_splits = (eff_ctx_pf > 32768u)
+                ? std::min<uint32_t>(std::min<uint32_t>(MAX_SPLITS, max_sp_mem), std::max<uint32_t>(8u, eff_ctx_pf / 2048u))
+                : ((M <= 32u) ? std::min<uint32_t>(8u, std::max<uint32_t>(4u, eff_ctx_pf / 2048u)) : 4u);
             InkFlashSkParams fsp{M, prefill_start_pos, in_stride, gate_off, sink_off, kv_ring,
-                                 lw.is_global ? 0u : SWA_WIN, base_slot * slot_kv_stride, n_splits, 0u, 0u, 0u};
+                                 lw.is_global ? 0u : SWA_WIN, n_splits, base_slot_kv_off};
             uint64_t pa = mm_push_constants(ctx, &fsp, sizeof(fsp));
             mm_enc_set_pipeline(ctx, p_attn_prefill_flash_nax_sk);
             mm_argtable_set_addr(at, 0, q_buf.gpu_addr);
@@ -2314,7 +2445,7 @@ private:
             mm_enc_dispatch_tg(ctx, (M + 31u) / 32u, HQ, n_splits, 128, 1, 1);
             enc_barrier();
 
-            InkAttnParams ap{M, in_stride, gate_off, sink_off, kv_ring, lw.is_global ? 0u : SWA_WIN, n_splits, slot_kv_stride, 0u, {0u, 0u, 0u, 0u}};
+            InkAttnParams ap{M, in_stride, gate_off, sink_off, kv_ring, lw.is_global ? 0u : SWA_WIN, n_splits, 0u, slot_kv_stride, {0u, 0u, 0u, 0u}};
             uint64_t pm = mm_push_constants(ctx, &ap, sizeof(ap));
             mm_enc_set_pipeline(ctx, p_attn_merge_gate);
             mm_argtable_set_addr(at, 0, part_o.gpu_addr);
@@ -2366,11 +2497,18 @@ private:
                 uint32_t eff_ctx = lw.is_global ? (max_pos_in_batch + 1u) : std::min(max_pos_in_batch + 1u, SWA_WIN);
                 uint32_t n_splits = 1u;
                 if (eff_ctx >= 1024u && M <= 32u) {
-                    n_splits = std::min<uint32_t>(MAX_SPLITS, std::max<uint32_t>(2u, eff_ctx / 512u));
-                    if (M * 8u * n_splits > 512u) n_splits = std::max<uint32_t>(1u, 512u / (M * 8u));
+                    if (eff_ctx > 32768u) {
+                        uint32_t max_sp_mem = std::max<uint32_t>(1u, PART_ROW_SPLITS / M);
+                        n_splits = std::min<uint32_t>(std::min<uint32_t>(MAX_SPLITS, max_sp_mem), std::max<uint32_t>(16u, eff_ctx / 2048u));
+                        uint32_t tg_cap = is_ultra ? 2048u : 1024u;
+                        if (M * 8u * n_splits > tg_cap) n_splits = std::max<uint32_t>(1u, tg_cap / (M * 8u));
+                    } else {
+                        n_splits = std::min<uint32_t>(16u, std::max<uint32_t>(2u, eff_ctx / 512u));
+                        if (M * 8u * n_splits > 512u) n_splits = std::max<uint32_t>(1u, 512u / (M * 8u));
+                    }
                 }
-                InkAttnParams ap{M, in_stride, gate_off, sink_off, kv_ring, lw.is_global ? 0u : SWA_WIN, n_splits, slot_kv_stride,
-                                 tree_mode ? tree_lay->base_pos : 0u,
+                InkAttnParams ap{M, in_stride, gate_off, sink_off, kv_ring, lw.is_global ? 0u : SWA_WIN, n_splits,
+                                 tree_mode ? tree_lay->base_pos : 0u, slot_kv_stride,
                                  {tree_mode ? tree_lay->br_off[0] : 0u, tree_mode ? tree_lay->br_off[1] : 0u,
                                   tree_mode ? tree_lay->br_off[2] : 0u, tree_mode ? tree_lay->br_off[3] : 0u}};
                 uint64_t pa = mm_push_constants(ctx, &ap, sizeof(ap));
@@ -3291,10 +3429,17 @@ public:
                          bool is_prefill, uint32_t prefill_start_pos, bool save_xp,
                          bool capture_dspark, uint32_t logits_mode, LayerDiag* out_diag = nullptr,
                          const VarSlotLayout* var_lay = nullptr, const TreeVerifyLayout* tree_lay = nullptr,
-                         uint32_t ckpt_local = 0u, uint32_t gpu_topk = 0u, bool inline_flush_obs = false) {
+                         uint32_t ckpt_local = 0u, uint32_t gpu_topk = 0u, bool inline_flush_obs = false,
+                         const uint16_t* chunk_mm_embeds = nullptr, const uint32_t* chunk_mm_local_pos = nullptr,
+                         uint32_t n_chunk_mm = 0u) {
         std::memcpy(tok_ids_buf.cpu_ptr, tok_ids, M * sizeof(uint32_t));
         std::memcpy(row_pos_buf.cpu_ptr, positions, M * sizeof(uint32_t));
         std::memcpy(row_slot_buf.cpu_ptr, slots, M * sizeof(uint32_t));
+        if (n_chunk_mm > 0u && chunk_mm_embeds && chunk_mm_local_pos) {
+            // Reuse idle o_out ([MAX_M, H] BF16) + router_ids ([MAX_M, 8] u32) BEFORE visit 0 -> 0 extra GPU RAM!
+            std::memcpy(o_out.cpu_ptr, chunk_mm_embeds, (size_t)n_chunk_mm * H * sizeof(uint16_t));
+            std::memcpy(router_ids.cpu_ptr, chunk_mm_local_pos, (size_t)n_chunk_mm * sizeof(uint32_t));
+        }
         uint32_t max_pos = 0;
         for (uint32_t i = 0; i < M; ++i) max_pos = std::max(max_pos, positions[i]);
 
@@ -3326,6 +3471,20 @@ public:
             mm_enc_set_argtable(ctx, at);
             mm_enc_dispatch_tg(ctx, M, 1, 1, 256, 1, 1);
             enc_barrier();
+
+            if (n_chunk_mm > 0u && chunk_mm_embeds && chunk_mm_local_pos) {
+                // Inkling-2 vision scatter AFTER embed_norm (100% bit-exact with mlx_vlm Inkling2Model!)
+                InkScatterMmParams sp{n_chunk_mm, H};
+                uint64_t psp = mm_push_constants(ctx, &sp, sizeof(sp));
+                mm_enc_set_pipeline(ctx, p_scatter_mm_embeds);
+                mm_argtable_set_addr(at, 0, o_out.gpu_addr);
+                mm_argtable_set_addr(at, 1, router_ids.gpu_addr);
+                mm_argtable_set_addr(at, 2, h_buf.gpu_addr);
+                mm_argtable_set_addr(at, 3, psp);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, n_chunk_mm, 1, 1, 256, 1, 1);
+                enc_barrier();
+            }
         }
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             encode_visit(v, M, n_slots_in, rows_per_slot, base_slot, is_prefill, prefill_start_pos,
@@ -5052,7 +5211,7 @@ public:
     uint32_t prefill(uint32_t slot, const uint32_t* tokens, uint32_t n_tokens,
                      float temperature = 0.0f, float top_p = 1.0f, int top_k = 0,
                      bool observe_dspark = true, LayerDiag* out_diag = nullptr,
-                     uint32_t save_prefix_len = 0u) {
+                     uint32_t save_prefix_len = 0u, const std::atomic<bool>* cancel_flag = nullptr) {
         if (n_tokens == 0u) return 0u;
         flush_pending_observe();
         uint32_t start = slot_pos[slot];
@@ -5067,6 +5226,7 @@ public:
         uint32_t n_chunks = (n_tokens + MAX_M - 1u) / MAX_M;
         uint32_t chunk_lim = (n_tokens + n_chunks - 1u) / n_chunks;
         for (uint32_t off = 0; off < n_tokens; off += chunk_lim) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) return 200006u;
             uint32_t cnt = std::min(chunk_lim, n_tokens - off);
             uint32_t c_start = start + off;
             for (uint32_t i = 0; i < cnt; ++i) pos_v[i] = c_start + i;
@@ -5089,6 +5249,111 @@ public:
             }
         }
         hist_append(slot, tokens, n_tokens);
+        uint32_t first = skip_unembed ? 0u : sample_row(0, temperature, top_p, top_k);
+        if (!skip_unembed) hist_append(slot, &first, 1u);
+        return first;
+    }
+
+    // Inkling-2 Multimodal Prefill: computes embed_norm(embed[tokens]), scatters mm_embeds_bf16 at mm_positions
+    // AFTER embed_norm (100% bit-exact with mlx_vlm Inkling2Model), and runs standard 1D causal prefill + drafter observe!
+    uint32_t prefill_embeds(
+        uint32_t slot, const uint32_t* tokens, uint32_t n_tokens,
+        const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+        float temperature = 0.0f, float top_p = 1.0f, int top_k = 0,
+        bool observe_dspark = true, LayerDiag* out_diag = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr
+    ) {
+        if (n_tokens == 0u) return 0u;
+        if (num_mm_tokens == 0u || !mm_positions || !mm_embeds_bf16) {
+            return prefill(slot, tokens, n_tokens, temperature, top_p, top_k, observe_dspark, out_diag, 0u, cancel_flag);
+        }
+        flush_pending_observe();
+        uint32_t start = slot_pos[slot];
+        uint32_t obs_win = use_dflash2() ? (uint32_t)df2_prefill_win : SWA_WIN;
+        uint32_t dsp_start_idx = (n_tokens > obs_win) ? (n_tokens - obs_win) : 0u;
+
+        // Check whether mm_positions is sorted ascending (always true from np.where in metal-mm-sidecar)
+        bool mm_sorted = true;
+        for (uint32_t i = 1u; i < num_mm_tokens; ++i) {
+            if (mm_positions[i] < mm_positions[i - 1u]) { mm_sorted = false; break; }
+        }
+
+        bool skip_unembed = (top_k == -2);
+        uint32_t gtk = skip_unembed ? 0u : pick_gpu_topk(temperature, top_k, 1u);
+        std::vector<uint32_t> pos_v(MAX_M), sl_v(MAX_M, slot);
+        std::vector<uint32_t> chunk_mm_pos;
+        std::vector<uint16_t> chunk_mm_tmp;
+        chunk_mm_pos.reserve(std::min(num_mm_tokens, MAX_M));
+
+        uint32_t n_chunks = (n_tokens + MAX_M - 1u) / MAX_M;
+        uint32_t chunk_lim = (n_tokens + n_chunks - 1u) / n_chunks;
+        uint32_t mm_cur = 0u;
+
+        for (uint32_t off = 0u; off < n_tokens; off += chunk_lim) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) return 200006u;
+            uint32_t cnt = std::min(chunk_lim, n_tokens - off);
+            uint32_t c_start = start + off;
+            for (uint32_t i = 0u; i < cnt; ++i) pos_v[i] = c_start + i;
+            bool is_last = (off + cnt == n_tokens);
+            bool need_cap = observe_dspark && has_drafter() && (off + cnt > dsp_start_idx);
+
+            chunk_mm_pos.clear();
+            const uint16_t* chunk_emb_ptr = nullptr;
+            if (mm_sorted) {
+                while (mm_cur < num_mm_tokens && mm_positions[mm_cur] < (int32_t)off) ++mm_cur;
+                uint32_t i0 = mm_cur;
+                while (mm_cur < num_mm_tokens && mm_positions[mm_cur] < (int32_t)(off + cnt)) {
+                    chunk_mm_pos.push_back((uint32_t)(mm_positions[mm_cur] - (int32_t)off));
+                    ++mm_cur;
+                }
+                if (!chunk_mm_pos.empty()) chunk_emb_ptr = mm_embeds_bf16 + (size_t)i0 * H;
+            } else {
+                chunk_mm_tmp.clear();
+                for (uint32_t i = 0u; i < num_mm_tokens; ++i) {
+                    int32_t mp = mm_positions[i];
+                    if (mp >= (int32_t)off && mp < (int32_t)(off + cnt)) {
+                        chunk_mm_pos.push_back((uint32_t)(mp - (int32_t)off));
+                        const uint16_t* row_p = mm_embeds_bf16 + (size_t)i * H;
+                        chunk_mm_tmp.insert(chunk_mm_tmp.end(), row_p, row_p + H);
+                    }
+                }
+                if (!chunk_mm_pos.empty()) chunk_emb_ptr = chunk_mm_tmp.data();
+            }
+
+            forward_batch(tokens + off, pos_v.data(), sl_v.data(), cnt, 1u, cnt, slot,
+                          cnt >= 8u, c_start, false, need_cap, (is_last && !skip_unembed) ? 1u : 0u,
+                          is_last ? out_diag : nullptr, nullptr, nullptr, 0u, is_last ? gtk : 0u,
+                          false, chunk_emb_ptr, chunk_mm_pos.empty() ? nullptr : chunk_mm_pos.data(),
+                          (uint32_t)chunk_mm_pos.size());
+            slot_pos[slot] = c_start + cnt;
+            if (need_cap && (off + cnt > dsp_start_idx)) {
+                uint32_t obs_local = (off < dsp_start_idx) ? (dsp_start_idx - off) : 0u;
+                if (is_last && !skip_unembed) {
+                    pending_obs_list[slot] = {true, slot, c_start + obs_local, cnt, obs_local, cnt - obs_local};
+                } else {
+                    dspark_observe(slot, c_start + obs_local, cnt, obs_local, cnt - obs_local);
+                }
+            }
+        }
+        // Append only non-image text tokens to n-gram lookup history (never match repeated image placeholder IDs!)
+        {
+            std::vector<uint32_t> text_only;
+            text_only.reserve(std::min<uint32_t>(n_tokens, 16384u));
+            uint32_t tail_start = (n_tokens > 16384u) ? (n_tokens - 16384u) : 0u;
+            uint32_t m_idx = 0u;
+            if (mm_sorted) {
+                while (m_idx < num_mm_tokens && mm_positions[m_idx] < (int32_t)tail_start) ++m_idx;
+            }
+            for (uint32_t t = tail_start; t < n_tokens; ++t) {
+                if (mm_sorted && m_idx < num_mm_tokens && mm_positions[m_idx] == (int32_t)t) {
+                    ++m_idx;
+                    continue;
+                }
+                if (tokens[t] == 200054u) continue;
+                text_only.push_back(tokens[t]);
+            }
+            if (!text_only.empty()) hist_append(slot, text_only.data(), (uint32_t)text_only.size());
+        }
         uint32_t first = skip_unembed ? 0u : sample_row(0, temperature, top_p, top_k);
         if (!skip_unembed) hist_append(slot, &first, 1u);
         return first;
@@ -5203,14 +5468,20 @@ public:
         if (!has_drafter() || draft_k <= 0) {
             return {decode_step_ar(slot, anchor_tok, temperature, top_p, top_k, false)};
         }
-        uint32_t max_k = (uint32_t)std::clamp(draft_k, 1, 7);
         uint32_t p0 = slot_pos[slot];
+        uint32_t cur_ctx_cap = active_global_ctx();
+        uint32_t kv_rem = (cur_ctx_cap > p0 + 1u) ? (cur_ctx_cap - p0 - 1u) : 0u;
+        if (kv_rem == 0u) {
+            return {decode_step_ar(slot, anchor_tok, temperature, top_p, top_k, false)};
+        }
+        uint32_t max_k = std::min<uint32_t>((uint32_t)std::clamp(draft_k, 1, 7), kv_rem);
 
         // Move 37 R10: Edit-Boundary >=10-Gram Cooldown-Bypass + Direct-Jump Escalating K = 15/63 -> 31/127 -> 63 -> 127 (B <= 128, 100% lossless!)
-        if (use_ngram && temperature <= 0.0f) {
+        if (use_ngram && temperature <= 0.0f && kv_rem >= 4u) {
             uint32_t ng_cap = (slot_ngram_streak[slot] >= 3) ? 127u
                             : ((slot_ngram_streak[slot] >= 2) ? 63u
                             : ((slot_ngram_streak[slot] >= 1) ? 127u : 63u));
+            ng_cap = std::min(ng_cap, kv_rem);
             uint32_t ng_drafts[128] = {};
             uint32_t ng_ml = 0u;
             uint32_t ng_k = try_ngram_lookup(slot, anchor_tok, ng_cap, ng_drafts, &ng_ml);
@@ -5285,7 +5556,7 @@ public:
         }
 
         uint32_t want_br = (max_tree_br > 0) ? (uint32_t)max_tree_br : (use_dflash2() ? 2u : ((temperature > 0.0f) ? 2u : 1u));
-        uint32_t tree_br = (use_bayes_pruner && (use_dflash2() || use_q4_markov || use_q8_markov) && want_br >= 2u)
+        uint32_t tree_br = (use_bayes_pruner && (use_dflash2() || use_q4_markov || use_q8_markov) && want_br >= 2u && kv_rem >= (uint32_t)std::clamp(max_tree_b, 8, 16))
             ? std::clamp(want_br, 1u, 4u) : 1u;
 
         uint32_t br_drafts[MAX_SLOTS][8] = {};
@@ -5512,7 +5783,12 @@ public:
                         : (use_bayes_pruner && n_active == 3u) ? std::min<uint32_t>(max_k, 5u)
                         : max_k);
         uint32_t p0[MAX_SLOTS] = {};
-        for (uint32_t r = 0; r < n_active; ++r) p0[r] = slot_pos[active_slots[r]];
+        uint32_t kv_rem_r[MAX_SLOTS] = {};
+        uint32_t cur_ctx_cap = active_global_ctx();
+        for (uint32_t r = 0; r < n_active; ++r) {
+            p0[r] = slot_pos[active_slots[r]];
+            kv_rem_r[r] = (cur_ctx_cap > p0[r] + 1u) ? (cur_ctx_cap - p0[r] - 1u) : 0u;
+        }
 
         uint32_t drafts[MAX_SLOTS][8] = {};
         float confs[MAX_SLOTS][8] = {};
@@ -5566,7 +5842,8 @@ public:
                 int best_r = -1;
                 float best_gain = -1.0f;
                 for (uint32_t r = 0; r < n_active; ++r) {
-                    if (cur_kr[r] < max_k && cum_p[r][cur_kr[r]] > best_gain) {
+                    uint32_t lim_r = std::min(max_k, kv_rem_r[r]);
+                    if (cur_kr[r] < lim_r && cum_p[r][cur_kr[r]] > best_gain) {
                         best_gain = cum_p[r][cur_kr[r]];
                         best_r = (int)r;
                     }
@@ -5586,8 +5863,11 @@ public:
             M_tot = best_M;
         } else {
             uint32_t per_k = std::min(max_k, (MAX_BATCH_VERIFY_M / n_active) - 1u);
-            for (uint32_t r = 0; r < n_active; ++r) kr[r] = per_k;
-            M_tot = n_active * (per_k + 1u);
+            M_tot = 0u;
+            for (uint32_t r = 0; r < n_active; ++r) {
+                kr[r] = std::min(per_k, kv_rem_r[r]);
+                M_tot += kr[r] + 1u;
+            }
         }
 
         // Pack variable per-slot rows into contiguous [0 .. M_tot-1] batch!
@@ -5955,7 +6235,7 @@ public:
                 mm_enc_dispatch_tg(ctx, 16, (M + 63u) >> 6, 1, 64, 1, 1);
             });
             double t_flash_loc = time_gpu(3, [&]{
-                InkFlashParams fp{M, 0u, 8600u, 5504u, 8576u, SWA_RING, SWA_WIN, 0u};
+                InkFlashParams fp{M, 0u, 8600u, 5504u, 8576u, SWA_RING, SWA_WIN, 0u, 0ull};
                 uint64_t pa = mm_push_constants(ctx, &fp, sizeof(fp));
                 mm_enc_set_pipeline(ctx, p_attn_prefill_flash_nax);
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);
@@ -5965,7 +6245,7 @@ public:
                 mm_enc_set_argtable(ctx, at); mm_enc_dispatch_tg(ctx, (M + 31u) / 32u, HQ, 1, 128, 1, 1);
             });
             double t_flash_glob = time_gpu(3, [&]{
-                InkFlashParams fp{M, 0u, 6552u, 3456u, 6528u, MAX_GLOBAL_CTX, 0u, 0u};
+                InkFlashParams fp{M, 0u, 6552u, 3456u, 6528u, BASE_GLOBAL_CTX, 0u, 0u, 0ull};
                 uint64_t pa = mm_push_constants(ctx, &fp, sizeof(fp));
                 mm_enc_set_pipeline(ctx, p_attn_prefill_flash_nax);
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);
@@ -6297,7 +6577,7 @@ public:
                         for (uint32_t v = 0; v < 48u; ++v) {
                             const auto& lw = weights.layers[VISIT_ORDER[v]];
                             uint32_t kv_ring = lw.is_global ? MAX_GLOBAL_CTX : SWA_RING;
-                            InkAttnParams ap{B, 6552u, 3456u, 6528u, kv_ring, lw.is_global ? 0u : SWA_WIN, 1u, HKV * kv_ring * HD, 0u, {0,0,0,0}};
+                            InkAttnParams ap{B, 6552u, 3456u, 6528u, kv_ring, lw.is_global ? 0u : SWA_WIN, 1u, 0u, (uint64_t)HKV * kv_ring * HD, {0,0,0,0}};
                             uint64_t pa = mm_push_constants(ctx, &ap, sizeof(ap));
                             mm_enc_set_pipeline(ctx, p_attn_decode_gqa3);
                             mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);
@@ -6411,7 +6691,7 @@ public:
                 for (uint32_t v = 0; v < 48u; ++v) {
                     const auto& lw = weights.layers[VISIT_ORDER[v]];
                     uint32_t kv_ring = lw.is_global ? GLOBAL_CTX_COMPACT : SWA_RING_COMPACT;
-                    InkAttnParams ap{M_c, 6552u, 3456u, 6528u, kv_ring, lw.is_global ? 0u : SWA_WIN, 1u, HKV * kv_ring * HD, 0u, {0,0,0,0}};
+                    InkAttnParams ap{M_c, 6552u, 3456u, 6528u, kv_ring, lw.is_global ? 0u : SWA_WIN, 1u, 0u, (uint64_t)HKV * kv_ring * HD, {0,0,0,0}};
                     uint64_t pa = mm_push_constants(ctx, &ap, sizeof(ap));
                     mm_enc_set_pipeline(ctx, p_attn_decode_gqa3);
                     mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);
@@ -6485,7 +6765,7 @@ public:
                 mm_enc_set_argtable(ctx, at); mm_enc_dispatch_tg_indirect(ctx, ind_down.gpu_addr, 256, 1, 1);
             });
             double t_floc = time_gpu(3, [&]{
-                InkFlashParams fp{M, 0u, 8600u, 5504u, 8576u, SWA_RING, SWA_WIN, 0u};
+                InkFlashParams fp{M, 0u, 8600u, 5504u, 8576u, SWA_RING, SWA_WIN, 0u, 0ull};
                 uint64_t pa = mm_push_constants(ctx, &fp, sizeof(fp));
                 mm_enc_set_pipeline(ctx, p_attn_prefill_flash_nax);
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);
@@ -6495,7 +6775,7 @@ public:
                 mm_enc_set_argtable(ctx, at); mm_enc_dispatch_tg(ctx, (M + 31u) / 32u, HQ, 1, 128, 1, 1);
             });
             double t_fglob = time_gpu(3, [&]{
-                InkFlashParams fp{M, 0u, 6552u, 3456u, 6528u, MAX_GLOBAL_CTX, 0u, 0u};
+                InkFlashParams fp{M, 0u, 6552u, 3456u, 6528u, BASE_GLOBAL_CTX, 0u, 0u, 0ull};
                 uint64_t pa = mm_push_constants(ctx, &fp, sizeof(fp));
                 mm_enc_set_pipeline(ctx, p_attn_prefill_flash_nax);
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);

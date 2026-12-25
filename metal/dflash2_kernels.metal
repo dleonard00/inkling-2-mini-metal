@@ -22,6 +22,32 @@ static constant constexpr float DF2_EPS    = 1e-6f;
 static constant constexpr float DF2_THETA  = 10000.0f;
 static constant constexpr float DF2_SOFTCAP = 30.0f;
 
+// 60-digit-exact Q0.64 turns-per-position table for DFlash2 RoPE (theta=10000, HD=128)
+// Eliminates FP32 angle phase loss at pos = 262K..1M (< 3.8e-7 rad error up to pos = 2^32!)
+constant constexpr uint64_t DF2_ROPE_STEP_Q64[64] = {
+    0x28be60db9391054aull, 0x234855e55644662full, 0x1e8dae29db02bb88ull, 0x1a754bcdf1528959ull,
+    0x16e96ecaebf83f44ull, 0x13d7416a896a28aaull, 0x112e743e936615eeull, 0x0ee0e780ee2a8099ull,
+    0x0ce2601005b0277cull, 0x0b28467931a8dd3dull, 0x09a96eb80f7efaf3ull, 0x085de7800fb32dcbull,
+    0x073ed00d7f5d2561ull, 0x0646339e03ecc18bull, 0x056ee9ce86c0d77bull, 0x04b47b368f3b0d41ull,
+    0x041309af8ec1b3bbull, 0x03873bca223a0a38ull, 0x030e2b042f8045f4ull, 0x02a5546164eea756ull,
+    0x024a8b144acc0654ull, 0x01fbecf10dbdd0deull, 0x01b7d86ca8570231ull, 0x017ce3f34b04400full,
+    0x0149d66800919d8cull, 0x011da0a5b82a7c86ull, 0x00f757df34bfe5e5ull, 0x00d630c00191eafbull,
+    0x00b97b348cbc83bdull, 0x00a09ec3006479c1ull, 0x008b176173e0158cull, 0x007872b8a7ec4e20ull,
+    0x00684dc4c179c52cull, 0x005a52c769d29a9full, 0x004e37806b266d65ull, 0x0043bba356e4aa55ull,
+    0x003aa782077acd6full, 0x0032cae4e7c62e7dull, 0x002bfc0adda24d05ull, 0x002616cb87806cceull,
+    0x0020fbd73341c2f4ull, 0x001c9010926aa60dull, 0x0018bbfcb87996fdull, 0x00156b46668e977full,
+    0x00128c520e12d9f9ull, 0x00100fe04cd6d8faull, 0x000de8bcf1fccef4ull, 0x000c0b78dd97a16aull,
+    0x000a6e2d468c2d51ull, 0x00090847242ea910ull, 0x0007d259a450a48aull, 0x0006c5f6bbe3aaa2ull,
+    0x0005dd8d00bf7af1ull, 0x0005144a172d6b0cull, 0x000466011629d480ull, 0x0003cf145a59a47bull,
+    0x00034c6251ecf9e5ull, 0x0002db34db71109bull, 0x00027932df3f5be6ull, 0x00022453d70e425aull,
+    0x0001dad5016848ffull, 0x00019b3007af15b3ull, 0x00016412e4ffae4cull, 0x00013458e2f59024ull,
+};
+
+inline float df2_rope_angle(uint i, uint pos) {
+    uint64_t frac_q64 = (uint64_t)pos * DF2_ROPE_STEP_Q64[i & 63u];
+    return (float)(frac_q64 >> 40) * (6.28318530717958647692f / 16777216.0f);
+}
+
 struct Df2PackTapsParams {
     uint count;
     uint stride_m;
@@ -161,7 +187,7 @@ kernel void df2_qkv_rope(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint i = tid & 63u;
-        float angle = (float)pos * (1.0f / metal::precise::pow(DF2_THETA, (float)(2u * i) / 128.0f));
+        float angle = df2_rope_angle(i, pos);
         float cs = (float)(bfloat)metal::precise::cos(angle);
         float sn = (float)(bfloat)metal::precise::sin(angle);
         float rot = (tid < 64u) ? -nrm[tid + 64u] : nrm[tid - 64u];
@@ -194,7 +220,7 @@ kernel void df2_qkv_rope(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint i = tid & 63u;
-        float angle = (float)pos * (1.0f / metal::precise::pow(DF2_THETA, (float)(2u * i) / 128.0f));
+        float angle = df2_rope_angle(i, pos);
         float cs = (float)(bfloat)metal::precise::cos(angle);
         float sn = (float)(bfloat)metal::precise::sin(angle);
         float rot = (tid < 64u) ? -nrm[tid + 64u] : nrm[tid - 64u];
@@ -683,7 +709,7 @@ kernel void df2_qkv_rope_obs_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint i = tid & 63u;
-    float angle = (float)pos * (1.0f / metal::precise::pow(DF2_THETA, (float)(2u * i) / 128.0f));
+    float angle = df2_rope_angle(i, pos);
     float cs = (float)(bfloat)metal::precise::cos(angle);
     float sn = (float)(bfloat)metal::precise::sin(angle);
     float rot = (tid < 64u) ? -nrm[tid + 64u] : nrm[tid - 64u];
